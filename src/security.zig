@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap PDF Standard Security Handler (RA8FW-1763):
+//! Zero-heap PDF Standard Security Handler:
 //! Supports RC4-40/128 (V=1/2/4), AES-128-CBC (V=4/R=4), and AES-256-CBC
 //! (V=5/R=5 PDF 1.7 Ext 3 & V=5/R=6 PDF 2.0 Algorithm 2.B) for empty and
 //! user passwords.
@@ -342,7 +342,7 @@ pub fn hashR6(password: []const u8, salt: *const [8]u8, user_key: []const u8) [3
     const pwd = password[0..@min(password.len, 127)];
     const ukey = user_key[0..@min(user_key.len, 48)];
     var k: [64]u8 = @splat(0);
-    var k_len: usize = 32;
+    var key_len: usize = 32;
     {
         var h = Sha256.init(.{});
         h.update(pwd);
@@ -357,14 +357,14 @@ pub fn hashR6(password: []const u8, salt: *const [8]u8, user_key: []const u8) [3
 
     var round: u32 = 0;
     while (round < 256) : (round += 1) {
-        const unit_len = pwd.len + k_len + ukey.len;
+        const unit_len = pwd.len + key_len + ukey.len;
         const total_len = unit_len * 64;
         var off: usize = 0;
         for (0..64) |_| {
             @memcpy(k1_buf[off .. off + pwd.len], pwd);
             off += pwd.len;
-            @memcpy(k1_buf[off .. off + k_len], k[0..k_len]);
-            off += k_len;
+            @memcpy(k1_buf[off .. off + key_len], k[0..key_len]);
+            off += key_len;
             @memcpy(k1_buf[off .. off + ukey.len], ukey);
             off += ukey.len;
         }
@@ -386,15 +386,15 @@ pub fn hashR6(password: []const u8, salt: *const [8]u8, user_key: []const u8) [3
         switch (mod3 % 3) {
             0 => {
                 Sha256.hash(e_buf[0..total_len], k[0..32], .{});
-                k_len = 32;
+                key_len = 32;
             },
             1 => {
                 Sha384.hash(e_buf[0..total_len], k[0..48], .{});
-                k_len = 48;
+                key_len = 48;
             },
             2 => {
                 Sha512.hash(e_buf[0..total_len], k[0..64], .{});
-                k_len = 64;
+                key_len = 64;
             },
             else => unreachable,
         }

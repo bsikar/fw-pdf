@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap PDF content-stream operator interpreter (RA8FW-1765):
+//! Zero-heap PDF content-stream operator interpreter:
 //! graphics state stack (`q`/`Q`), CTM (`cm`), color spaces, paths & clipping,
 //! text state & matrix, XObjects (`Do`), and inline images (`BI`/`ID`/`EI`).
 

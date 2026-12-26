@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap RFC 1950 (zlib) + RFC 1951 (DEFLATE) decompressor for PDF
-//! `FlateDecode` streams (RA8FW-1762).
+//! `FlateDecode` streams.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -351,7 +351,7 @@ pub fn zlibCompressStored(src: []const u8, out: []u8) PdfError![]u8 {
 test "pdf flate roundtrips stored zlib stream and checks adler32" {
     const testing = std.testing;
     try testing.expectEqual(@as(u32, 0x11E6_0398), adler32("Wikipedia"));
-    const payload = "RA8 PDF flate inline test payload";
+    const payload = "fw_pdf flate inline test payload";
     var compressed: [128]u8 = undefined;
     const z = try zlibCompressStored(payload, &compressed);
     var decoded: [128]u8 = undefined;

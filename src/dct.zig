@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap Baseline JPEG (SOF0) DCT decoder for PDF `DCTDecode` streams
-//! (RA8FW-1762). Supports 8-bit grayscale (1-component), YCbCr->RGB
+//! Supports 8-bit grayscale (1-component), YCbCr->RGB
 //! (3-component, 4:4:4 / 4:2:2 / 4:2:0), and 4-component CMYK.
 
 const std = @import("std");

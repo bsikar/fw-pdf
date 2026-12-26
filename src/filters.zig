@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap PDF 1.7 / 2.0 stream filter chain (RA8FW-1762):
+//! Zero-heap PDF 1.7 / 2.0 stream filter chain:
 //! `FlateDecode` (+ TIFF/PNG predictors), `LZWDecode`, `ASCII85Decode`,
 //! `ASCIIHexDecode`, `RunLengthDecode`, `DCTDecode`, `CCITTFaxDecode`.
 

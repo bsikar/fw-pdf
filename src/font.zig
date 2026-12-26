@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap PDF font & encoding subsystem (RA8FW-1766):
+//! Zero-heap PDF font & encoding subsystem:
 //! - TrueType/OpenType SFNT metrics interface (`head`/`hhea`/`maxp`/`hmtx`/`cmap`)
 //! - Type1 / CFF basic header & matrix parser
 //! - Standard-14 width tables, WinAnsi/MacRoman/PDFDoc + `/Differences`

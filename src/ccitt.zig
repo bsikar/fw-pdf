@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap ITU-T T.4 (CCITT Group 3 1D MH / 2D MR) and T.6 (Group 4 MMR)
-//! bi-level fax decoder for PDF `CCITTFaxDecode` streams (RA8FW-1762).
+//! bi-level fax decoder for PDF `CCITTFaxDecode` streams.
 
 const std = @import("std");
 const types = @import("types.zig");

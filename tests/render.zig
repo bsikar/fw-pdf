@@ -1,17 +1,16 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Tests for RA8FW-1764 (page tree, boxes, outlines, metadata),
-//! RA8FW-1765 (content-stream operators), RA8FW-1766 (fonts, SFNT, Type1/CFF,
-//! CIDFont, ToUnicode & CJK CMaps), RA8FW-1767 (grayscale band rasterizer),
-//! and RA8FW-1768 (margin auto-crop, 2-column article zoom, text reflow).
+//! Tests for page tree, boxes, outlines, metadata, content-stream operators,
+//! fonts (SFNT, Type1/CFF, CIDFont, ToUnicode & CJK CMaps), grayscale band
+//! rasterizer, margin auto-crop, 2-column article zoom, and text reflow.
 
 const std = @import("std");
 const testing = std.testing;
 const pdf = @import("fw_pdf");
 const builder = @import("pdf_builder.zig");
 
-test "RA8FW-1764: page tree inheritance, CropBox/Rotate, outlines, and Info/XMP metadata" {
+test "page tree inheritance, CropBox/Rotate, outlines, and Info/XMP metadata" {
     var pdf_buf: [4096]u8 = undefined;
     const raw = try builder.buildSampleMultiPagePdf(&pdf_buf);
 
@@ -43,7 +42,7 @@ test "RA8FW-1764: page tree inheritance, CropBox/Rotate, outlines, and Info/XMP 
     // Info metadata
     const meta = try pdf.pages.extractMetadata(&doc, &scratch);
     try testing.expectEqualStrings("Sample Book", meta.title.slice());
-    try testing.expectEqualStrings("RA8 Team", meta.author.slice());
+    try testing.expectEqualStrings("fw_pdf", meta.author.slice());
     try testing.expectEqualStrings("fw_pdf", meta.producer.slice());
 
     // XMP tag extraction helper
@@ -51,7 +50,7 @@ test "RA8FW-1764: page tree inheritance, CropBox/Rotate, outlines, and Info/XMP 
     try testing.expectEqualStrings("XMP Book", pdf.pages.extractXmpTag(xmp, "dc:title").?);
 }
 
-test "RA8FW-1765: content-stream interpreter graphics stack, CTM, clip, text, inline image" {
+test "content-stream interpreter graphics stack, CTM, clip, text, inline image" {
     const Counter = struct {
         fills: u32 = 0,
         strokes: u32 = 0,
@@ -103,7 +102,7 @@ test "RA8FW-1765: content-stream interpreter graphics stack, CTM, clip, text, in
     try testing.expectEqual(@as(u8, 0), interp.state().fill_color.toGray());
 }
 
-test "RA8FW-1766: SFNT metrics, Type1/CFF basic, ToUnicode CMap, CIDFont, CJK CMap" {
+test "SFNT metrics, Type1/CFF basic, ToUnicode CMap, CIDFont, CJK CMap" {
     // 1. Minimal synthetic TrueType SFNT with head, hhea, maxp, hmtx, cmap (format 4)
     var sfnt: [256]u8 = @splat(0);
     std.mem.writeInt(u32, sfnt[0..4], 0x00010000, .big); // TrueType
@@ -193,7 +192,7 @@ test "RA8FW-1766: SFNT metrics, Type1/CFF basic, ToUnicode CMap, CIDFont, CJK CM
     try testing.expectEqualStrings("\xE6\x97\xA5\xE6\x9C\xAC", cjk);
 }
 
-test "RA8FW-1767: bounded-RAM grayscale band rasterizer renders vectors, even-odd, and XObject image" {
+test "bounded-RAM grayscale band rasterizer renders vectors, even-odd, and XObject image" {
     var pdf_buf: [4096]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "1.7");
     try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
@@ -225,7 +224,7 @@ test "RA8FW-1767: bounded-RAM grayscale band rasterizer renders vectors, even-od
     try testing.expectEqual(@as(u8, 192), c3.getPixel(75, 85)); // bottom-right texel
 }
 
-test "RA8FW-1768: margin auto-crop, 2-column article zoom, and text-extraction reflow" {
+test "margin auto-crop, 2-column article zoom, and text-extraction reflow" {
     // 1. Margin auto-crop & 2-column gutter detection across banded renders
     var band_px: [200 * 40]u8 = undefined;
     var scanner = pdf.PageLayoutScanner.init(200, 200, 240);
@@ -285,7 +284,7 @@ test "RA8FW-1768: margin auto-crop, 2-column article zoom, and text-extraction r
     try testing.expectEqualStrings("Hello World\nLine Two\n\nParagraph Two", text);
 }
 
-test "RA8FW-1764: PDFDocEncoding and UTF-16BE surrogate pair text string decoding" {
+test "PDFDocEncoding and UTF-16BE surrogate pair text string decoding" {
     var out: [64]u8 = undefined;
     // PDFDocEncoding Euro (0xA0) + emdash (0x84)
     const s1 = try pdf.pages.decodePdfTextString(&.{ 0xA0, '5', 0x84, '9' }, &out);
@@ -296,7 +295,7 @@ test "RA8FW-1764: PDFDocEncoding and UTF-16BE surrogate pair text string decodin
     try testing.expectEqualStrings("\xF0\x9F\x93\x96", s2);
 }
 
-test "RA8FW-1765: pageToDeviceMatrix supports 0/90/180/270 rotations accurately" {
+test "pageToDeviceMatrix supports 0/90/180/270 rotations accurately" {
     const box = pdf.Rect{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 200 };
     const m0 = pdf.raster.pageToDeviceMatrix(box, 0, 100, 200);
     const p0 = m0.transformPoint(.{ .x = 0, .y = 200 });
@@ -312,7 +311,7 @@ test "RA8FW-1765: pageToDeviceMatrix supports 0/90/180/270 rotations accurately"
     try testing.expect(@abs(m270.determinant()) > 0.1);
 }
 
-test "RA8FW-1766: WinAnsi, MacRoman, and /Differences glyph override decoding" {
+test "WinAnsi, MacRoman, and /Differences glyph override decoding" {
     try testing.expectEqual(@as(u21, 0x20AC), pdf.font.winAnsiToUnicode(0x80));
     try testing.expectEqual(@as(u21, 0x2014), pdf.font.winAnsiToUnicode(0x97));
     try testing.expectEqual(@as(u21, 0x00E9), pdf.font.macRomanToUnicode(0x8E));
@@ -337,7 +336,7 @@ test "RA8FW-1766: WinAnsi, MacRoman, and /Differences glyph override decoding" {
     try testing.expectEqualStrings("\xE2\x82\xAC\xC3\xA9", try pf.decodeText("AB", &out));
 }
 
-test "RA8FW-1767: even-odd fill (f*) leaves inner donut hole white and clipping W restricts ink" {
+test "even-odd fill (f*) leaves inner donut hole white and clipping W restricts ink" {
     var px: [64 * 64]u8 = undefined;
     var canvas = try pdf.BandCanvas.init(&px, 64, 0, 64, 64);
     canvas.clear(255);
@@ -354,7 +353,7 @@ test "RA8FW-1767: even-odd fill (f*) leaves inner donut hole white and clipping 
     try testing.expectEqual(@as(u8, 255), canvas.getPixel(2, 2)); // outside stays white
 }
 
-test "RA8FW-1767: cubic Bezier stroke and Form XObject rendering" {
+test "cubic Bezier stroke and Form XObject rendering" {
     var pdf_buf: [4096]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "1.7");
     try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
@@ -379,7 +378,7 @@ test "RA8FW-1767: cubic Bezier stroke and Form XObject rendering" {
     try testing.expectEqual(@as(u8, 0), canvas.getPixel(4, 32));
 }
 
-test "RA8FW-1768: single-column page is not misclassified as 2-column article" {
+test "single-column page is not misclassified as 2-column article" {
     var px: [200 * 100]u8 = undefined;
     var canvas = try pdf.BandCanvas.init(&px, 200, 0, 100, 100);
     canvas.clear(255);

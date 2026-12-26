@@ -3,7 +3,7 @@
 //!
 //! Zero-heap pure-Zig DjVu (`AT&TFORM`/`DJVU`/`DJVM`) container parser,
 //! ZP adaptive binary arithmetic coder, BZZ (BWT+MTF+ZP) decompressor,
-//! JB2 bi-level mask decoder, and IW44 wavelet grayscale decoder (RA8FW-1770).
+//! JB2 bi-level mask decoder, and IW44 wavelet grayscale decoder.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -604,7 +604,7 @@ fn encodeUint(enc: *ZpEncoder, val: u32, bits: u5) !void {
     }
 }
 
-test "RA8FW-1770: ZP adaptive coder, BZZ inverse BWT+MTF, and IW44 lifting round-trip" {
+test "ZP adaptive coder, BZZ inverse BWT+MTF, and IW44 lifting round-trip" {
     // 1. ZP-coder round-trip
     var zp_buf: [256]u8 = undefined;
     var enc = ZpEncoder.init(&zp_buf);
@@ -654,7 +654,7 @@ test "RA8FW-1770: ZP adaptive coder, BZZ inverse BWT+MTF, and IW44 lifting round
     try std.testing.expectEqualSlices(i32, &orig, &line);
 }
 
-test "RA8FW-1770: DJVM multi-page container, IW44 grayscale background, and JB2 bi-level blit" {
+test "DJVM multi-page container, IW44 grayscale background, and JB2 bi-level blit" {
     // Build JB2Z payload: 16x16 page, 1 NewMark (4x4 solid black square at (2,2)) + 1 Blit at (10,10)
     var jb2_buf: [512]u8 = undefined;
     @memcpy(jb2_buf[0..4], "JB2Z");
@@ -758,7 +758,7 @@ test "RA8FW-1770: DJVM multi-page container, IW44 grayscale background, and JB2 
     try std.testing.expectEqual(@as(u8, 200), canvas.getPixel(8, 8)); // background between marks
 }
 
-test "RA8FW-1770: single-page AT&TFORM DJVU container and rotation metadata" {
+test "single-page AT&TFORM DJVU container and rotation metadata" {
     var buf: [128]u8 = undefined;
     @memcpy(buf[0..8], "AT&TFORM");
     @memcpy(buf[12..16], "DJVU");
@@ -778,7 +778,7 @@ test "RA8FW-1770: single-page AT&TFORM DJVU container and rotation metadata" {
     try std.testing.expectError(PdfError.PageOutOfRange, doc.getPage(1));
 }
 
-test "RA8FW-1770: DjVu rejects malformed magic, truncated chunks, and invalid BZZ indices" {
+test "DjVu rejects malformed magic, truncated chunks, and invalid BZZ indices" {
     try std.testing.expectError(PdfError.InvalidDjVu, DjVuDocument.open("NOTDJVU!"));
     try std.testing.expectError(PdfError.InvalidDjVu, DjVuDocument.open("AT&TFORM\x00\x00\x00\xFFDJVU"));
     var out: [16]u8 = undefined;

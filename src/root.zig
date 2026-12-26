@@ -4,7 +4,7 @@
 //! Public surface of `fw_pdf` -- pure-Zig, zero-heap, freestanding PDF 1.7/2.0
 //! and DjVu parser, filter chain, Standard Security Handler, content-stream
 //! interpreter, font/CMap subsystem, bounded-RAM grayscale band rasterizer,
-//! smart reading tools, and DjVu decoder (RA8FW-1760..1770).
+//! smart reading tools, and DjVu decoder.
 
 pub const types = @import("types.zig");
 pub const lexer = @import("lexer.zig");

@@ -1,16 +1,15 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Core unit & conformance tests for RA8FW-1761 (lexer, xref, ObjStm,
-//! incremental updates), RA8FW-1762 (all stream filters & predictors),
-//! and RA8FW-1763 (RC4/AES-128/AES-256 Standard Security Handler).
+//! Core unit & conformance tests for lexer, xref, ObjStm, incremental updates,
+//! all stream filters & predictors, and RC4/AES-128/AES-256 Standard Security Handler.
 
 const std = @import("std");
 const testing = std.testing;
 const pdf = @import("fw_pdf");
 const builder = @import("pdf_builder.zig");
 
-test "RA8FW-1761: lexer handles literal strings, hex strings, escaped names, dicts, refs" {
+test "lexer handles literal strings, hex strings, escaped names, dicts, refs" {
     var lex = pdf.lexer.Lexer.init("<< /Key#20Name (Hello (World)\\n\\101) /Hex <48 69 4> /Ref 12 0 R /Arr [1 -2.5 true null] >>");
     const val = try lex.parseValue(0);
     const dict = val.asDict().?;
@@ -34,7 +33,7 @@ test "RA8FW-1761: lexer handles literal strings, hex strings, escaped names, dic
     try testing.expect((try it.next()).? == .null_val);
 }
 
-test "RA8FW-1761: incremental update overrides object via /Prev chain" {
+test "incremental update overrides object via /Prev chain" {
     var pdf_buf: [4096]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "1.7");
     try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
@@ -60,7 +59,7 @@ test "RA8FW-1761: incremental update overrides object via /Prev chain" {
     try testing.expectEqualStrings("Updated Title", meta.title.slice());
 }
 
-test "RA8FW-1761: PDF 1.5 XRef stream with PNG Up predictor and ObjStm compressed objects" {
+test "PDF 1.5 XRef stream with PNG Up predictor and ObjStm compressed objects" {
     var pdf_buf: [8192]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "2.0");
 
@@ -125,7 +124,7 @@ test "RA8FW-1761: PDF 1.5 XRef stream with PNG Up predictor and ObjStm compresse
     try testing.expectApproxEqAbs(@as(f32, 150.0), pg.media_box.width(), 0.01);
 }
 
-test "RA8FW-1762: ASCIIHex, ASCII85, RunLength, Flate+Predictors, LZW, DCT, CCITT" {
+test "ASCIIHex, ASCII85, RunLength, Flate+Predictors, LZW, DCT, CCITT" {
     var out: [1024]u8 = undefined;
     var scratch: [1024]u8 = undefined;
 
@@ -195,7 +194,7 @@ test "RA8FW-1762: ASCIIHex, ASCII85, RunLength, Flate+Predictors, LZW, DCT, CCIT
     try testing.expectEqualStrings("Hello World", chained);
 }
 
-test "RA8FW-1763: Standard Security Handler RC4-128, AES-128, and AES-256 (R5 & R6)" {
+test "Standard Security Handler RC4-128, AES-128, and AES-256 (R5 & R6)" {
     const file_id = "0123456789ABCDEF";
     const o_val: [32]u8 = @splat(0xAA);
     const p_val: i32 = -4;
@@ -244,13 +243,13 @@ test "RA8FW-1763: Standard Security Handler RC4-128, AES-128, and AES-256 (R5 & 
     const val_salt = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
     const key_salt = [8]u8{ 9, 10, 11, 12, 13, 14, 15, 16 };
     const u_hash = pdf.security.hashR6("", &val_salt, &.{});
-    const k_hash = pdf.security.hashR6("", &key_salt, &.{});
+    const key_hash = pdf.security.hashR6("", &key_salt, &.{});
     var u_buf48: [48]u8 = undefined;
     @memcpy(u_buf48[0..32], &u_hash);
     @memcpy(u_buf48[32..40], &val_salt);
     @memcpy(u_buf48[40..48], &key_salt);
     var ue32: [32]u8 = undefined;
-    _ = try pdf.security.aes256CbcEncryptRaw(k_hash, @splat(0), &file_key32, &ue32);
+    _ = try pdf.security.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue32);
 
     var u48_hex: [96]u8 = undefined;
     var ue_hex: [64]u8 = undefined;
@@ -273,7 +272,7 @@ test "RA8FW-1763: Standard Security Handler RC4-128, AES-128, and AES-256 (R5 & 
     try testing.expectEqualStrings("PDF 2.0 AES-256 Stream!", pt256);
 }
 
-test "RA8FW-1761: PDF header version validation and startxref scan" {
+test "PDF header version validation and startxref scan" {
     const v17 = try pdf.xref.parseHeader("%PDF-1.7\n");
     try testing.expectEqual(@as(u8, 1), v17.major);
     try testing.expectEqual(@as(u8, 7), v17.minor);
@@ -286,26 +285,26 @@ test "RA8FW-1761: PDF header version validation and startxref scan" {
     try testing.expectError(pdf.PdfError.InvalidHeader, pdf.xref.parseHeader("%PDF-9.9\n"));
 }
 
-test "RA8FW-1761: lexer handles comments, octal escapes, and line continuations" {
+test "lexer handles comments, octal escapes, and line continuations" {
     var lex = pdf.lexer.Lexer.init("% header comment\n(Line\\\nCont\\041\\r\\n\\t\\\\\\(\\)) % trailing\n");
     const val = try lex.parseValue(0);
     var out: [64]u8 = undefined;
     try testing.expectEqualStrings("LineCont!\r\n\t\\()", try val.asString().?.decode(&out));
 }
 
-test "RA8FW-1762: FlateDecode dynamic Huffman with LZ77 overlapping run-length match" {
+test "FlateDecode dynamic Huffman with LZ77 overlapping run-length match" {
     const rle_zlib = [_]u8{ 0x78, 0x9C, 0x73, 0x74, 0xC4, 0x0D, 0x00, 0x67, 0x32, 0x07, 0x1D };
     var out: [512]u8 = undefined;
     const dec1 = try pdf.flate.inflateZlib(&rle_zlib, &out);
     try testing.expectEqual(@as(usize, 28), dec1.len);
     for (dec1) |b| try testing.expectEqual(@as(u8, 'A'), b);
 
-    const dyn_zlib = [_]u8{ 0x78, 0xDA, 0xB5, 0xCE, 0xFB, 0x52, 0x82, 0x40, 0x18, 0x87, 0xE1, 0x5B, 0xF9, 0x35, 0x9D, 0x0F, 0x58, 0x5A, 0x2A, 0xD9, 0xD1, 0x24, 0xB2, 0x83, 0x65, 0x66, 0x59, 0x36, 0xD5, 0x2C, 0xF0, 0x01, 0x2B, 0xB0, 0x8B, 0x0B, 0x08, 0x58, 0xDD, 0x7B, 0xDE, 0x44, 0x7F, 0xBF, 0x33, 0xCF, 0xBC, 0x83, 0xB6, 0x6E, 0x8E, 0xB4, 0x6A, 0xB3, 0x51, 0x43, 0x9C, 0x29, 0xD2, 0xC6, 0xDC, 0xC3, 0x9C, 0x94, 0xD4, 0x7C, 0x62, 0x31, 0xCC, 0x90, 0xA5, 0x64, 0x90, 0x2D, 0x1D, 0x82, 0x53, 0x0A, 0x16, 0x71, 0x1B, 0xDD, 0xCC, 0x75, 0x23, 0x26, 0x30, 0x23, 0xC5, 0x5D, 0x6E, 0xB3, 0x94, 0x4B, 0xD1, 0xC2, 0x5E, 0xB5, 0xB6, 0x7F, 0x50, 0x6F, 0x34, 0xF5, 0x43, 0xB4, 0x2F, 0x3A, 0xC6, 0xA5, 0x79, 0xD5, 0xBD, 0xBE, 0xB9, 0xBD, 0xEB, 0xDD, 0x3F, 0xF4, 0x1F, 0x07, 0x4F, 0xC3, 0xE7, 0x97, 0xD1, 0xEB, 0xDB, 0x18, 0xCC, 0xB2, 0x1D, 0x72, 0x3D, 0x9F, 0x4F, 0x82, 0x30, 0x12, 0x32, 0x9E, 0xAA, 0x24, 0xCD, 0x66, 0x79, 0x51, 0xCE, 0xB1, 0x74, 0xBE, 0xBC, 0xB2, 0xFA, 0xB9, 0xB6, 0xB5, 0xB1, 0xA9, 0x7D, 0x9D, 0x6C, 0xBF, 0x7F, 0x7C, 0xFF, 0xFE, 0x1C, 0xB5, 0xD6, 0x77, 0x2A, 0xC7, 0xA7, 0x67, 0xBB, 0x18, 0xFA, 0x84, 0x69, 0xC6, 0xED, 0x00, 0x96, 0x92, 0xB9, 0x80, 0x2B, 0x0B, 0x4C, 0xB2, 0x28, 0x4E, 0x20, 0x17, 0x1B, 0x48, 0x17, 0x39, 0x64, 0xF3, 0x12, 0x8E, 0xF4, 0x90, 0xFB, 0x3C, 0x24, 0x74, 0xA4, 0x4A, 0xA9, 0xD0, 0x7A, 0x7A, 0x1D, 0x8A, 0x84, 0x43, 0x2A, 0x01, 0x69, 0x5C, 0x04, 0xE8, 0x1B, 0x26, 0x2C, 0x26, 0x9C, 0x04, 0x49, 0x24, 0x65, 0xEA, 0x87, 0x65, 0xE5, 0x9F, 0xF9, 0x3F, 0x2E, 0xB5, 0x78, 0x78 };
+    const dyn_zlib = [_]u8{ 0x78, 0xDA, 0xB5, 0xCE, 0xE9, 0x52, 0x83, 0x30, 0x18, 0x46, 0xE1, 0x5B, 0x79, 0x1D, 0xF7, 0x85, 0xBA, 0x56, 0x6B, 0xDD, 0x2D, 0x62, 0x5D, 0xAA, 0x55, 0xEB, 0x56, 0x47, 0x3B, 0x81, 0x7C, 0x81, 0x14, 0x48, 0x68, 0x80, 0x02, 0x55, 0xEF, 0xDD, 0xDE, 0x84, 0xBF, 0xCF, 0xCC, 0x33, 0x47, 0x14, 0x83, 0x84, 0x0B, 0x24, 0xB9, 0x21, 0xAB, 0x2F, 0x7D, 0x4C, 0xC8, 0x68, 0x2B, 0x20, 0x96, 0xC0, 0x89, 0x58, 0x46, 0x36, 0x79, 0x9A, 0x13, 0x78, 0xA5, 0x58, 0x2C, 0x3D, 0xB4, 0x73, 0x21, 0x62, 0xA6, 0x30, 0x26, 0x23, 0x85, 0xF4, 0x58, 0x26, 0xB5, 0x6A, 0x62, 0x63, 0x73, 0x6B, 0x7B, 0xA7, 0xBE, 0xBB, 0xD7, 0xD8, 0xC7, 0xD9, 0x79, 0xCB, 0xBE, 0x70, 0x2E, 0xDB, 0x57, 0xD7, 0x37, 0xB7, 0x9D, 0xBB, 0xFB, 0xEE, 0xC3, 0xE3, 0x53, 0xEF, 0xF9, 0xE5, 0xF5, 0xED, 0xBD, 0x0F, 0xE6, 0x7A, 0x9C, 0x84, 0x1F, 0xC8, 0x61, 0x18, 0xC5, 0x4A, 0x27, 0x23, 0x93, 0x66, 0xF9, 0xB8, 0x28, 0xAB, 0x09, 0x66, 0x4E, 0x67, 0xE7, 0xE6, 0xBF, 0x16, 0x56, 0x96, 0x96, 0xAD, 0xC1, 0xD1, 0xEA, 0xC7, 0xE7, 0xF7, 0xEF, 0xCF, 0x41, 0x73, 0x71, 0xAD, 0x76, 0x78, 0x7C, 0xB2, 0x8E, 0x5E, 0x40, 0x18, 0xE5, 0xD2, 0x0B, 0xE1, 0x1A, 0x5D, 0x28, 0x08, 0x5D, 0x62, 0x98, 0xC7, 0x49, 0x0A, 0x3D, 0xDD, 0x40, 0x36, 0xCD, 0x11, 0x9B, 0x54, 0xE0, 0xDA, 0x47, 0x11, 0xC8, 0x88, 0xD0, 0xD2, 0x26, 0xA3, 0xD2, 0xEA, 0x34, 0xEA, 0x30, 0xA4, 0x38, 0x99, 0x14, 0x64, 0x49, 0x15, 0xA2, 0x6B, 0x3B, 0x70, 0x99, 0xE2, 0x29, 0xD2, 0x58, 0xEB, 0x2C, 0x88, 0xAA, 0xDA, 0x3F, 0xF3, 0x7F, 0x40, 0x32, 0x78, 0x89 };
     const dec2 = try pdf.flate.inflateZlib(&dyn_zlib, &out);
-    try testing.expectEqualStrings("RA8FW-1762 pure-Zig zero-heap FlateDecode dynamic Huffman verification: 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz !@#$%^&*()-_=+[]{}|;:',.<>?/ The quick brown fox jumps over the lazy dog while Cortex-M85 renders e-ink PDF bands smoothly. The quick brown fox jumps over the lazy dog while Cortex-M85 renders e-ink PDF bands smoothly.", dec2);
+    try testing.expectEqualStrings("fw_pdf pure-Zig zero-heap FlateDecode dynamic Huffman verification: 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz !@#$%^&*()-_=+[]{}|;:',.<>?/ The quick brown fox jumps over the lazy dog while Cortex-M85 renders e-ink PDF bands smoothly. The quick brown fox jumps over the lazy dog while Cortex-M85 renders e-ink PDF bands smoothly.", dec2);
 }
 
-test "RA8FW-1762: LZWDecode EarlyChange=0 mode" {
+test "LZWDecode EarlyChange=0 mode" {
     // Clear(256), 'X'(88), 'Y'(89), 258("XY"), EOD(257)
     // 256=100000000, 88=001011000, 89=001011001, 258=100000010, 257=100000001
     // Bytes: 10000000 00010110 00001011 00110000 00101000 00001000
@@ -315,7 +314,7 @@ test "RA8FW-1762: LZWDecode EarlyChange=0 mode" {
     try testing.expectEqualStrings("XYXY", dec);
 }
 
-test "RA8FW-1762: PNG Average and Up predictors round-trip" {
+test "PNG Average and Up predictors round-trip" {
     const raw = [_]u8{
         0, 10, 20, 30, // None -> [10, 20, 30]
         2, 5, 5, 5, // Up -> [15, 25, 35]
@@ -326,7 +325,7 @@ test "RA8FW-1762: PNG Average and Up predictors round-trip" {
     try testing.expectEqualSlices(u8, &.{ 10, 20, 30, 15, 25, 35, 8, 18, 29 }, dec);
 }
 
-test "RA8FW-1762: CCITT Group 3 2D (K>0) mixed 1D and 2D scanlines" {
+test "CCITT Group 3 2D (K>0) mixed 1D and 2D scanlines" {
     // Row 0: EOL(000000000001) + tag=1 (1D) + 2W(0111) + 4B(011) + 2W(0111)
     // Row 1: EOL(000000000001) + tag=0 (2D) + V0(1) + V0(1) + V0(1)
     // Bits: 00000000 0001_1_011 1_011_0111 00000000 0001_0_111 -> 0x00, 0x1B, 0xB7, 0x00, 0x17
@@ -336,7 +335,7 @@ test "RA8FW-1762: CCITT Group 3 2D (K>0) mixed 1D and 2D scanlines" {
     try testing.expectEqualSlices(u8, &.{ 0b00111100, 0b00111100 }, dec);
 }
 
-test "RA8FW-1763: end-to-end RC4-40 R=2 encrypted PDF document decryption" {
+test "end-to-end RC4-40 R=2 encrypted PDF document decryption" {
     const file_id = "ID1234567890ABCD";
     const o_val: [32]u8 = @splat(0x42);
     const p_val: i32 = -4;
@@ -389,7 +388,7 @@ test "RA8FW-1763: end-to-end RC4-40 R=2 encrypted PDF document decryption" {
     try testing.expectEqualStrings("Decrypted", extracted);
 }
 
-test "RA8FW-1763: AES-256 R=5 PDF 1.7 Extension 3 authentication and decryption" {
+test "AES-256 R=5 PDF 1.7 Extension 3 authentication and decryption" {
     const file_key32: [32]u8 = @splat(0x3C);
     const val_salt = [8]u8{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
     const key_salt = [8]u8{ 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 };
@@ -400,18 +399,18 @@ test "RA8FW-1763: AES-256 R=5 PDF 1.7 Extension 3 authentication and decryption"
     h1.update(&val_salt);
     h1.final(&u_hash);
 
-    var k_hash: [32]u8 = undefined;
+    var key_hash: [32]u8 = undefined;
     var h2 = std.crypto.hash.sha2.Sha256.init(.{});
     h2.update("userpw");
     h2.update(&key_salt);
-    h2.final(&k_hash);
+    h2.final(&key_hash);
 
     var u_buf: [48]u8 = undefined;
     @memcpy(u_buf[0..32], &u_hash);
     @memcpy(u_buf[32..40], &val_salt);
     @memcpy(u_buf[40..48], &key_salt);
     var ue: [32]u8 = undefined;
-    _ = try pdf.security.aes256CbcEncryptRaw(k_hash, @splat(0), &file_key32, &ue);
+    _ = try pdf.security.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue);
 
     const o_val: [48]u8 = @splat(0x99);
     var o_hex: [96]u8 = undefined;

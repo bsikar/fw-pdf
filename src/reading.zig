@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap smart reading modes for e-ink displays (RA8FW-1768):
+//! Zero-heap smart reading modes for e-ink displays:
 //! - Smart margin auto-crop across banded grayscale renders
 //! - 2-column article gutter detector & reading-order zoom viewports
 //! - Content-stream text extraction & reflow mode

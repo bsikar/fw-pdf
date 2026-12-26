@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap PDF vector path, text glyph, and XObject image rasterizer
-//! targeting bounded-RAM grayscale `BandCanvas` strips (RA8FW-1767).
+//! targeting bounded-RAM grayscale `BandCanvas` strips.
 
 const std = @import("std");
 const types = @import("types.zig");

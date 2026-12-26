@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Conformance, adversarial hardening, and native Zig 0.17 `std.testing.fuzz`
-//! suite for `fw_pdf` (RA8FW-1769). Covers malformed xrefs, cyclic page/outline
+//! suite for `fw_pdf`. Covers malformed xrefs, cyclic page/outline
 //! trees, nesting bombs, filter bombs, encrypted inputs, and DjVu fuzzing.
 
 const std = @import("std");
@@ -10,7 +10,7 @@ const testing = std.testing;
 const pdf = @import("fw_pdf");
 const builder = @import("pdf_builder.zig");
 
-test "RA8FW-1769: cyclic page tree is rejected with CycleDetected" {
+test "cyclic page tree is rejected with CycleDetected" {
     var pdf_buf: [2048]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "1.7");
     try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
@@ -24,7 +24,7 @@ test "RA8FW-1769: cyclic page tree is rejected with CycleDetected" {
     try testing.expectError(pdf.PdfError.CycleDetected, pdf.pages.countPages(&doc, &scratch));
 }
 
-test "RA8FW-1769: cyclic outline tree is rejected with CycleDetected" {
+test "cyclic outline tree is rejected with CycleDetected" {
     var pdf_buf: [2048]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "1.7");
     try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>");
@@ -43,7 +43,7 @@ test "RA8FW-1769: cyclic outline tree is rejected with CycleDetected" {
     try testing.expectError(pdf.PdfError.CycleDetected, pdf.pages.extractOutlines(&doc, pl, &items, &scratch));
 }
 
-test "RA8FW-1769: cyclic /Prev xref chain and malformed xrefs fail cleanly" {
+test "cyclic /Prev xref chain and malformed xrefs fail cleanly" {
     var pdf_buf: [2048]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "1.7");
     try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
@@ -66,7 +66,7 @@ test "RA8FW-1769: cyclic /Prev xref chain and malformed xrefs fail cleanly" {
     try testing.expectError(pdf.PdfError.InvalidXref, pdf.Document.open("%PDF-1.7\nstartxref\n99999\n%%EOF", &entries, &scratch));
 }
 
-test "RA8FW-1769: deeply nested containers and stream bombs stay strictly bounded" {
+test "deeply nested containers and stream bombs stay strictly bounded" {
     // 80 nested arrays exceeds max_nesting_depth (48)
     var deep: [160]u8 = undefined;
     @memset(deep[0..80], '[');
@@ -138,7 +138,7 @@ fn fuzzExerciseAll(input: []const u8) void {
     } else |_| {}
 }
 
-test "RA8FW-1769: deterministic seeded mutation fuzzing across PDF, filters, and DjVu" {
+test "deterministic seeded mutation fuzzing across PDF, filters, and DjVu" {
     var seed_pdf_buf: [4096]u8 = undefined;
     const valid_pdf = try builder.buildSampleMultiPagePdf(&seed_pdf_buf);
 
@@ -179,7 +179,7 @@ const seed_content = framedSeed("q 0.5 g 10 10 20 20 re f BT /F1 12 Tf (Hi) Tj E
 const seed_djvu = framedSeed("AT&TFORM\x00\x00\x00\x16DJVUINFO\x00\x00\x00\x0A\x00\x10\x00\x10\x18\x00\x2C\x01\x16\x01");
 const seed_cmap = framedSeed("1 beginbfchar <01> <0041> endbfchar");
 
-test "RA8FW-1769: std.testing.fuzz native Zig fuzz target" {
+test "std.testing.fuzz native Zig fuzz target" {
     const one = struct {
         fn one(_: void, smith: *testing.Smith) anyerror!void {
             var buf: [2048]u8 = undefined;

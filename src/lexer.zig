@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap PDF 1.7 / 2.0 lexer and structural object parser (RA8FW-1761).
+//! Zero-heap PDF 1.7 / 2.0 lexer and structural object parser.
 //! Dictionaries and arrays are represented as validated zero-copy byte spans
 //! with bounded nesting depth so arbitrarily large structures consume O(1) RAM.
 
@@ -554,8 +554,8 @@ pub const DictIter = struct {
     pub fn next(self: *DictIter) PdfError!?DictEntry {
         self.lex.skipWhitespaceAndComments();
         if (self.lex.pos >= self.lex.data.len) return null;
-        const k_tok = try self.lex.nextToken();
-        const key = switch (k_tok) {
+        const key_tok = try self.lex.nextToken();
+        const key = switch (key_tok) {
             .name => |n| n,
             .eof => return null,
             else => return PdfError.InvalidSyntax,

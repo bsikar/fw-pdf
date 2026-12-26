@@ -3,7 +3,7 @@
 //!
 //! Zero-heap PDF page-tree walker (cycle-safe, inherited MediaBox/CropBox/
 //! Rotate/Resources), outline bookmark tree walker, and Info/XMP metadata
-//! extractor (RA8FW-1764).
+//! extractor.
 
 const std = @import("std");
 const types = @import("types.zig");

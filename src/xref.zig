@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap PDF 1.7 / 2.0 cross-reference table, PDF 1.5 XRef stream,
-//! compressed `ObjStm`, and incremental update chain loader (RA8FW-1761).
+//! compressed `ObjStm`, and incremental update chain loader.
 
 const std = @import("std");
 const types = @import("types.zig");
@@ -79,7 +79,7 @@ pub const Document = struct {
         }
         if (doc.encrypt_dict) |ed| {
             var handler = try security.SecurityHandler.parseEncryptDict(ed, doc.file_id[0..doc.file_id_len]);
-            handler.authenticateUser("") catch {};
+            handler.authenticateUser("") catch |err| if (err != PdfError.InvalidPassword) return err;
             doc.sec = handler;
         }
         return doc;

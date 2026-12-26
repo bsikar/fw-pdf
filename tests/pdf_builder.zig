@@ -2,7 +2,7 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap synthetic valid PDF 1.7 / 2.0 builder for unit, conformance,
-//! and fuzz seed generation (RA8FW-1769).
+//! and fuzz seed generation.
 
 const std = @import("std");
 const pdf = @import("fw_pdf");
@@ -96,7 +96,7 @@ pub fn buildSampleMultiPagePdf(buf: []u8) ![]const u8 {
     try b.addObject(8, "<< /Type /Outlines /First 9 0 R /Last 10 0 R /Count 2 >>");
     try b.addObject(9, "<< /Title (Chapter 1) /Parent 8 0 R /Next 10 0 R /Dest [3 0 R /Fit] >>");
     try b.addObject(10, "<< /Title <FEFF004300680061007000200032> /Parent 8 0 R /Prev 9 0 R /A << /S /GoTo /D [5 0 R /Fit] >> >>");
-    try b.addObject(11, "<< /Title (Sample Book) /Author (RA8 Team) /Producer (fw_pdf) >>");
+    try b.addObject(11, "<< /Title (Sample Book) /Author (fw_pdf) /Producer (fw_pdf) >>");
     _ = try b.finishClassicXref(1, "/Info 11 0 R");
     return b.bytes();
 }
