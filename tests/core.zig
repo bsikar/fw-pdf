@@ -446,3 +446,309 @@ test "hashR6 clamps passwords over 127 bytes without overflowing k1_buf" {
     const h_clamped = pdf.security.hashR6(long_pw[0..127], &salt, ukey[0..48]);
     try testing.expectEqualSlices(u8, &h_clamped, &h_long);
 }
+
+test "large dense xref table loads and resolves with incremental updates" {
+    const alloc = testing.allocator;
+    const base_count: u32 = 4096;
+    const extra_count: u32 = 5;
+    const total_unique: usize = base_count + extra_count;
+
+    var pdf_buf = try alloc.alloc(u8, 512 * 1024);
+    defer alloc.free(pdf_buf);
+    var pos: usize = 0;
+
+    const appendSlice = struct {
+        fn run(buf: []u8, p: *usize, s: []const u8) !void {
+            if (p.* + s.len > buf.len) return error.BufferTooSmall;
+            @memcpy(buf[p.* .. p.* + s.len], s);
+            p.* += s.len;
+        }
+    }.run;
+    const appendFmt = struct {
+        fn run(buf: []u8, p: *usize, comptime fmt: []const u8, args: anytype) !void {
+            const out = try std.fmt.bufPrint(buf[p.*..], fmt, args);
+            p.* += out.len;
+        }
+    }.run;
+
+    var expected_offsets = try alloc.alloc(u64, total_unique);
+    defer alloc.free(expected_offsets);
+    @memset(expected_offsets, 0);
+
+    try appendSlice(pdf_buf, &pos, "%PDF-1.7\n");
+
+    expected_offsets[1] = pos;
+    try appendSlice(pdf_buf, &pos, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    expected_offsets[2] = pos;
+    try appendSlice(pdf_buf, &pos, "2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+
+    var i: u32 = 3;
+    while (i < base_count) : (i += 1) {
+        expected_offsets[i] = pos;
+        try appendFmt(pdf_buf, &pos, "{d} 0 obj\n{d}\nendobj\n", .{ i, i + 10_000 });
+    }
+
+    const base_xref = pos;
+    try appendFmt(pdf_buf, &pos, "xref\n0 {d}\n0000000000 65535 f \n", .{base_count});
+    i = 1;
+    while (i < base_count) : (i += 1) {
+        try appendFmt(pdf_buf, &pos, "{d:0>10} 00000 n \n", .{expected_offsets[i]});
+    }
+    try appendFmt(
+        pdf_buf,
+        &pos,
+        "trailer\n<< /Size {d} /Root 1 0 R >>\nstartxref\n{d}\n%%EOF\n",
+        .{ base_count, base_xref },
+    );
+
+    // Incremental update overriding objects 3, 2048, 4095 and adding 4096..4100.
+    const override_objs = [_]u32{ 3, 2048, 4095 };
+    for (override_objs) |num| {
+        expected_offsets[num] = pos;
+        try appendFmt(pdf_buf, &pos, "{d} 0 obj\n{d}\nendobj\n", .{ num, num + 900_000 });
+    }
+    i = base_count;
+    while (i < base_count + extra_count) : (i += 1) {
+        expected_offsets[i] = pos;
+        try appendFmt(pdf_buf, &pos, "{d} 0 obj\n{d}\nendobj\n", .{ i, i + 50_000 });
+    }
+
+    const inc_xref = pos;
+    try appendFmt(
+        pdf_buf,
+        &pos,
+        "xref\n3 1\n{d:0>10} 00000 n \n2048 1\n{d:0>10} 00000 n \n4095 6\n",
+        .{ expected_offsets[3], expected_offsets[2048] },
+    );
+    i = 4095;
+    while (i < base_count + extra_count) : (i += 1) {
+        try appendFmt(pdf_buf, &pos, "{d:0>10} 00000 n \n", .{expected_offsets[i]});
+    }
+    try appendFmt(
+        pdf_buf,
+        &pos,
+        "trailer\n<< /Size {d} /Root 1 0 R /Prev {d} >>\nstartxref\n{d}\n%%EOF\n",
+        .{ total_unique, base_xref, inc_xref },
+    );
+
+    // Exact-size buffer must succeed even with incremental update overlap rows.
+    const entries = try alloc.alloc(pdf.XrefEntry, total_unique);
+    defer alloc.free(entries);
+    var scratch: [4096]u8 = undefined;
+
+    const doc = try pdf.Document.open(pdf_buf[0..pos], entries, &scratch);
+    try testing.expectEqual(total_unique, doc.entry_count);
+    try testing.expectEqual(@as(u8, 2), doc.update_count);
+
+    for (0..total_unique) |idx| {
+        const num: u32 = @intCast(idx);
+        try testing.expectEqual(num, doc.entries[idx].obj_num);
+        const found = doc.findEntry(num) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(num, found.obj_num);
+        try testing.expectEqual(expected_offsets[idx], found.offset_or_stm);
+        if (idx == 0) {
+            try testing.expectEqual(pdf.xref.EntryKind.free, found.kind);
+        } else {
+            try testing.expectEqual(pdf.xref.EntryKind.in_use, found.kind);
+        }
+    }
+
+    try testing.expect(doc.findEntry(@intCast(total_unique)) == null);
+    try testing.expect(doc.findEntry(999_999) == null);
+    try testing.expect(doc.findEntry(std.math.maxInt(u32)) == null);
+
+    // Verify resolved values for overridden, untouched, and newly added objects.
+    const v3 = try doc.resolve(.{ .ref = .{ .num = 3, .gen = 0 } }, &scratch);
+    try testing.expectEqual(@as(?i64, 900_003), v3.asInt());
+    const v2048 = try doc.resolve(.{ .ref = .{ .num = 2048, .gen = 0 } }, &scratch);
+    try testing.expectEqual(@as(?i64, 902_048), v2048.asInt());
+    const v4095 = try doc.resolve(.{ .ref = .{ .num = 4095, .gen = 0 } }, &scratch);
+    try testing.expectEqual(@as(?i64, 904_095), v4095.asInt());
+    const v1000 = try doc.resolve(.{ .ref = .{ .num = 1000, .gen = 0 } }, &scratch);
+    try testing.expectEqual(@as(?i64, 11_000), v1000.asInt());
+    const v4100 = try doc.resolve(.{ .ref = .{ .num = 4100, .gen = 0 } }, &scratch);
+    try testing.expectEqual(@as(?i64, 54_100), v4100.asInt());
+}
+
+test "sparse scrambled xref subsections, duplicates, and capacity edge cases" {
+    const alloc = testing.allocator;
+    const sparse_count: usize = 2048;
+
+    var pdf_buf = try alloc.alloc(u8, 512 * 1024);
+    defer alloc.free(pdf_buf);
+    var pos: usize = 0;
+
+    const appendSlice = struct {
+        fn run(buf: []u8, p: *usize, s: []const u8) !void {
+            if (p.* + s.len > buf.len) return error.BufferTooSmall;
+            @memcpy(buf[p.* .. p.* + s.len], s);
+            p.* += s.len;
+        }
+    }.run;
+    const appendFmt = struct {
+        fn run(buf: []u8, p: *usize, comptime fmt: []const u8, args: anytype) !void {
+            const out = try std.fmt.bufPrint(buf[p.*..], fmt, args);
+            p.* += out.len;
+        }
+    }.run;
+
+    // Build sparse object numbers (root = 10, pages = 20, plus 2048 sparse objects
+    // at 1000 + k*3, plus high sentinel 1_000_000) so direct-index misses and
+    // binary search + in-place merge/compaction are thoroughly exercised.
+    const unique_count: usize = 2 + sparse_count + 1;
+    var obj_nums = try alloc.alloc(u32, unique_count);
+    defer alloc.free(obj_nums);
+    var obj_offs = try alloc.alloc(u64, unique_count);
+    defer alloc.free(obj_offs);
+
+    try appendSlice(pdf_buf, &pos, "%PDF-1.7\n");
+
+    obj_nums[0] = 10;
+    obj_offs[0] = pos;
+    try appendSlice(pdf_buf, &pos, "10 0 obj\n<< /Type /Catalog /Pages 20 0 R >>\nendobj\n");
+
+    obj_nums[1] = 20;
+    obj_offs[1] = pos;
+    try appendSlice(pdf_buf, &pos, "20 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+
+    for (0..sparse_count) |k| {
+        const num: u32 = 1000 + @as(u32, @intCast(k)) * 3;
+        obj_nums[2 + k] = num;
+        obj_offs[2 + k] = pos;
+        try appendFmt(pdf_buf, &pos, "{d} 0 obj\n{d}\nendobj\n", .{ num, num });
+    }
+
+    obj_nums[unique_count - 1] = 1_000_000;
+    obj_offs[unique_count - 1] = pos;
+    try appendSlice(pdf_buf, &pos, "1000000 0 obj\n777\nendobj\n");
+
+    // Older /Prev section: holds the first half of objects (plus stale offsets for 10 & 1_000_000).
+    const prev_xref = pos;
+    try appendSlice(pdf_buf, &pos, "xref\n");
+    try appendSlice(pdf_buf, &pos, "10 1\n0000000001 00000 n \n");
+    try appendSlice(pdf_buf, &pos, "1000000 1\n0000000002 00000 n \n");
+    // Repeat an entry from the older section before finishing so mid-section
+    // compaction runs while sorted_count > 0 and frees slots for remaining unique entries.
+    var idx: usize = sparse_count / 2;
+    while (idx > 0) {
+        idx -= 1;
+        try appendFmt(pdf_buf, &pos, "{d} 1\n{d:0>10} 00000 n \n", .{ obj_nums[2 + idx], obj_offs[2 + idx] });
+        if (idx == sparse_count / 4) {
+            try appendFmt(pdf_buf, &pos, "{d} 1\n0000000555 00000 n \n", .{obj_nums[2 + sparse_count / 2 - 1]});
+            try appendFmt(pdf_buf, &pos, "{d} 1\n0000000666 00000 n \n", .{obj_nums[2 + sparse_count / 2 - 2]});
+        }
+    }
+    try appendFmt(
+        pdf_buf,
+        &pos,
+        "trailer\n<< /Size 1000001 /Root 10 0 R >>\nstartxref\n{d}\n%%EOF\n",
+        .{prev_xref},
+    );
+
+    // Newer section: emits high sentinel, root/pages, second half in descending order,
+    // plus intra-section duplicate entries with bogus offsets (must NOT overwrite first-seen
+    // and must NOT overflow exact-size buffer).
+    const main_xref = pos;
+    try appendSlice(pdf_buf, &pos, "xref\n");
+    try appendFmt(pdf_buf, &pos, "1000000 1\n{d:0>10} 00000 n \n", .{obj_offs[unique_count - 1]});
+    try appendFmt(pdf_buf, &pos, "20 1\n{d:0>10} 00000 n \n", .{obj_offs[1]});
+    try appendFmt(pdf_buf, &pos, "10 1\n{d:0>10} 00000 n \n", .{obj_offs[0]});
+    // Intra-section duplicates with bogus offsets right after first definitions.
+    try appendSlice(pdf_buf, &pos, "1000000 1\n0000000999 00000 n \n");
+    try appendSlice(pdf_buf, &pos, "10 1\n0000000888 00000 n \n");
+    idx = sparse_count;
+    while (idx > sparse_count / 2) {
+        idx -= 1;
+        try appendFmt(pdf_buf, &pos, "{d} 1\n{d:0>10} 00000 n \n", .{ obj_nums[2 + idx], obj_offs[2 + idx] });
+    }
+    // Trailing duplicate after full unique set to test exact-capacity compaction.
+    try appendFmt(pdf_buf, &pos, "{d} 1\n0000000777 00000 n \n", .{obj_nums[2 + sparse_count - 1]});
+    try appendFmt(
+        pdf_buf,
+        &pos,
+        "trailer\n<< /Size 1000001 /Root 10 0 R /Prev {d} >>\nstartxref\n{d}\n%%EOF\n",
+        .{ prev_xref, main_xref },
+    );
+
+    const exact_entries = try alloc.alloc(pdf.XrefEntry, unique_count);
+    defer alloc.free(exact_entries);
+    var scratch: [4096]u8 = undefined;
+
+    const doc = try pdf.Document.open(pdf_buf[0..pos], exact_entries, &scratch);
+    try testing.expectEqual(unique_count, doc.entry_count);
+
+    for (1..doc.entry_count) |k| {
+        try testing.expect(doc.entries[k - 1].obj_num < doc.entries[k].obj_num);
+    }
+    for (0..unique_count) |k| {
+        const found = doc.findEntry(obj_nums[k]) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(obj_offs[k], found.offset_or_stm);
+    }
+
+    // Gaps and out-of-range object numbers must return null.
+    try testing.expect(doc.findEntry(0) == null);
+    try testing.expect(doc.findEntry(1) == null);
+    try testing.expect(doc.findEntry(1001) == null);
+    try testing.expect(doc.findEntry(1002) == null);
+    try testing.expect(doc.findEntry(999_999) == null);
+    try testing.expect(doc.findEntry(1_000_001) == null);
+
+    const high_val = try doc.resolve(.{ .ref = .{ .num = 1_000_000, .gen = 0 } }, &scratch);
+    try testing.expectEqual(@as(?i64, 777), high_val.asInt());
+
+    // One-too-small and zero-length buffers must fail with LimitExceeded.
+    try testing.expectError(pdf.PdfError.LimitExceeded, pdf.Document.open(pdf_buf[0..pos], exact_entries[0 .. unique_count - 1], &scratch));
+    try testing.expectError(pdf.PdfError.LimitExceeded, pdf.Document.open(pdf_buf[0..pos], exact_entries[0..0], &scratch));
+}
+
+test "non-ascending XRef stream Index subsections sort and keep first-seen" {
+    var pdf_buf: [8192]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "2.0");
+
+    try b.addObject(1, "<< /Type /Catalog /Pages 10 0 R >>");
+    try b.addObject(10, "<< /Type /Pages /Kids [] /Count 0 >>");
+    try b.addObject(11, "111");
+    try b.addObject(20, "2020");
+    try b.addObject(21, "2121");
+
+    // /Index [20 2 10 2 0 2 20 1]: 7 rows total, 6 unique entries (obj 20 repeated).
+    const xref_off = b.pos;
+    const rows = [_][4]u8{
+        .{ 1, @truncate(b.offsets[20] >> 8), @truncate(b.offsets[20]), 0 }, // obj 20 (first)
+        .{ 1, @truncate(b.offsets[21] >> 8), @truncate(b.offsets[21]), 0 }, // obj 21
+        .{ 1, @truncate(b.offsets[10] >> 8), @truncate(b.offsets[10]), 0 }, // obj 10
+        .{ 1, @truncate(b.offsets[11] >> 8), @truncate(b.offsets[11]), 0 }, // obj 11
+        .{ 0, 0, 0, 255 }, // obj 0 free
+        .{ 1, @truncate(b.offsets[1] >> 8), @truncate(b.offsets[1]), 0 }, // obj 1
+        .{ 1, 0, 99, 0 }, // obj 20 duplicate with bogus offset (must be ignored)
+    };
+    const raw_bytes = std.mem.asBytes(&rows);
+    var xref_zlib: [256]u8 = undefined;
+    const xref_comp = try pdf.flate.zlibCompressStored(raw_bytes, &xref_zlib);
+
+    try b.addStreamObject(
+        30,
+        "/Type /XRef /Size 31 /Root 1 0 R /W [1 2 1] /Index [20 2 10 2 0 2 20 1] /Filter /FlateDecode",
+        xref_comp,
+    );
+    try b.writeFmt("startxref\n{d}\n%%EOF\n", .{xref_off});
+
+    // Exact-size 6-entry buffer for 6 unique objects across 7 stream rows.
+    var entries: [6]pdf.XrefEntry = undefined;
+    var scratch: [4096]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    try testing.expectEqual(@as(usize, 6), doc.entry_count);
+
+    const expected_nums = [_]u32{ 0, 1, 10, 11, 20, 21 };
+    for (expected_nums, 0..) |num, k| {
+        try testing.expectEqual(num, doc.entries[k].obj_num);
+        try testing.expect(doc.findEntry(num) != null);
+    }
+    const e20 = doc.findEntry(20) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, b.offsets[20]), e20.offset_or_stm);
+    const v20 = try doc.resolve(.{ .ref = .{ .num = 20, .gen = 0 } }, &scratch);
+    try testing.expectEqual(@as(?i64, 2020), v20.asInt());
+    try testing.expect(doc.findEntry(2) == null);
+    try testing.expect(doc.findEntry(19) == null);
+    try testing.expect(doc.findEntry(22) == null);
+}

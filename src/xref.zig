@@ -58,6 +58,7 @@ pub const Document = struct {
         var visited: [32]u64 = undefined;
         var visited_cnt: usize = 0;
 
+        var loader = XrefLoader{ .doc = &doc };
         var cur_off: ?u64 = start_xref;
         while (cur_off) |off| {
             if (visited_cnt >= visited.len) return PdfError.CycleDetected;
@@ -67,7 +68,7 @@ pub const Document = struct {
             visited[visited_cnt] = off;
             visited_cnt += 1;
             doc.update_count = @intCast(visited_cnt);
-            cur_off = try doc.loadXrefAt(off, scratch);
+            cur_off = try doc.loadXrefAt(&loader, off, scratch);
         }
 
         if (doc.root_ref == null) return PdfError.InvalidXref;
@@ -101,32 +102,22 @@ pub const Document = struct {
     }
 
     pub fn findEntry(self: *const Document, obj_num: u32) ?XrefEntry {
-        for (self.entries[0..self.entry_count]) |e| {
-            if (e.obj_num == obj_num) return e;
-        }
-        return null;
+        return findInSorted(self.entries[0..self.entry_count], obj_num);
     }
 
-    fn insertIfAbsent(self: *Document, entry: XrefEntry) PdfError!void {
-        if (self.findEntry(entry.obj_num) != null) return;
-        if (self.entry_count >= self.entries.len) return PdfError.LimitExceeded;
-        self.entries[self.entry_count] = entry;
-        self.entry_count += 1;
-    }
-
-    fn loadXrefAt(self: *Document, offset: u64, scratch: []u8) PdfError!?u64 {
+    fn loadXrefAt(self: *Document, loader: *XrefLoader, offset: u64, scratch: []u8) PdfError!?u64 {
         if (offset >= self.data.len) return PdfError.InvalidXref;
         var lex = lexer.Lexer.initAt(self.data, @intCast(offset));
         lex.skipWhitespaceAndComments();
         if (lex.pos >= self.data.len) return PdfError.InvalidXref;
 
         if (lex.pos + 4 <= self.data.len and std.mem.eql(u8, self.data[lex.pos .. lex.pos + 4], "xref")) {
-            return self.loadClassicXref(&lex, scratch);
+            return self.loadClassicXref(loader, &lex, scratch);
         }
-        return self.loadXrefStream(@intCast(offset), scratch);
+        return self.loadXrefStream(loader, @intCast(offset), scratch);
     }
 
-    fn loadClassicXref(self: *Document, lex: *lexer.Lexer, scratch: []u8) PdfError!?u64 {
+    fn loadClassicXref(self: *Document, loader: *XrefLoader, lex: *lexer.Lexer, scratch: []u8) PdfError!?u64 {
         const kw = try lex.nextToken();
         if (kw != .keyword or !std.mem.eql(u8, kw.keyword, "xref")) return PdfError.InvalidXref;
 
@@ -170,7 +161,7 @@ pub const Document = struct {
                     else => return PdfError.InvalidXref,
                 };
                 const obj_num = std.math.add(u32, first_num, i) catch return PdfError.InvalidXref;
-                try self.insertIfAbsent(.{
+                try loader.insert(.{
                     .obj_num = obj_num,
                     .kind = kind,
                     .offset_or_stm = ent_off,
@@ -178,6 +169,7 @@ pub const Document = struct {
                 });
             }
         }
+        loader.commit();
 
         const tr_kw = try lex.nextToken();
         if (tr_kw != .keyword or !std.mem.eql(u8, tr_kw.keyword, "trailer")) return PdfError.InvalidXref;
@@ -189,7 +181,7 @@ pub const Document = struct {
         if (try lexer.dictLookup(tr_dict, "XRefStm")) |xsv| {
             if (xsv.asInt()) |xoff| {
                 if (xoff >= 0 and @as(u64, @intCast(xoff)) < self.data.len) {
-                    _ = try self.loadXrefStream(@intCast(xoff), scratch);
+                    _ = try self.loadXrefStream(loader, @intCast(xoff), scratch);
                 }
             }
         }
@@ -202,7 +194,7 @@ pub const Document = struct {
         return null;
     }
 
-    fn loadXrefStream(self: *Document, offset: usize, scratch: []u8) PdfError!?u64 {
+    fn loadXrefStream(self: *Document, loader: *XrefLoader, offset: usize, scratch: []u8) PdfError!?u64 {
         const obj = try lexer.parseIndirectObject(self.data, offset);
         const stm = switch (obj.value) {
             .stream => |s| s,
@@ -273,7 +265,7 @@ pub const Document = struct {
                 };
                 const obj_num = std.math.add(u32, first, i) catch return PdfError.InvalidXref;
                 if (f3 > std.math.maxInt(u16)) return PdfError.InvalidXref;
-                try self.insertIfAbsent(.{
+                try loader.insert(.{
                     .obj_num = obj_num,
                     .kind = kind,
                     .offset_or_stm = f2,
@@ -281,6 +273,7 @@ pub const Document = struct {
                 });
             }
         }
+        loader.commit();
 
         if (try lexer.dictLookup(stm.dict_bytes, "Prev")) |pv| {
             if (pv.asInt()) |poff| {
@@ -460,4 +453,202 @@ fn readBeUint(bytes: []const u8) u64 {
     var acc: u64 = 0;
     for (bytes) |b| acc = (acc << 8) | b;
     return acc;
+}
+
+const XrefLoader = struct {
+    doc: *Document,
+    sorted_count: usize = 0,
+    staged_sorted_strict: bool = true,
+
+    fn insert(self: *XrefLoader, entry: XrefEntry) PdfError!void {
+        if (findInSorted(self.doc.entries[0..self.sorted_count], entry.obj_num) != null) {
+            return;
+        }
+        if (self.doc.entry_count > self.sorted_count and
+            self.doc.entries[self.doc.entry_count - 1].obj_num == entry.obj_num)
+        {
+            return;
+        }
+        if (self.doc.entry_count >= self.doc.entries.len) {
+            if (self.compactStagedFor(entry.obj_num)) return;
+            if (self.doc.entry_count >= self.doc.entries.len) return PdfError.LimitExceeded;
+        }
+        if (self.doc.entry_count > self.sorted_count and
+            entry.obj_num <= self.doc.entries[self.doc.entry_count - 1].obj_num)
+        {
+            self.staged_sorted_strict = false;
+        }
+        self.doc.entries[self.doc.entry_count] = entry;
+        self.doc.entry_count += 1;
+    }
+
+    fn compactStagedFor(self: *XrefLoader, obj_num: u32) bool {
+        const staged = self.doc.entries[self.sorted_count..self.doc.entry_count];
+        if (staged.len == 0) return false;
+
+        const cap_rem = self.doc.entries.len - self.sorted_count;
+        const unique_len = if (self.staged_sorted_strict) staged.len else blk: {
+            stableSortEntries(staged);
+            break :blk dedupSorted(staged);
+        };
+        self.doc.entry_count = self.sorted_count + unique_len;
+        self.staged_sorted_strict = true;
+
+        const dup = findInSorted(self.doc.entries[self.sorted_count..self.doc.entry_count], obj_num) != null;
+
+        // Merge into the sorted prefix when free or when at least half of the
+        // remaining buffer holds unique entries, bounding total merges to O(log N).
+        if (self.sorted_count == 0 or unique_len * 2 >= cap_rem) {
+            self.mergeCommitted();
+        }
+        return dup;
+    }
+
+    fn commit(self: *XrefLoader) void {
+        const staged = self.doc.entries[self.sorted_count..self.doc.entry_count];
+        if (staged.len == 0) return;
+
+        if (!self.staged_sorted_strict) {
+            stableSortEntries(staged);
+            self.doc.entry_count = self.sorted_count + dedupSorted(staged);
+        }
+        self.mergeCommitted();
+    }
+
+    fn mergeCommitted(self: *XrefLoader) void {
+        const total = self.doc.entry_count;
+        if (self.sorted_count > 0 and self.sorted_count < total) {
+            inPlaceMerge(self.doc.entries[0..total], self.sorted_count);
+        }
+        self.sorted_count = total;
+        self.staged_sorted_strict = true;
+    }
+};
+
+fn findInSorted(entries: []const XrefEntry, obj_num: u32) ?XrefEntry {
+    if (obj_num < entries.len and entries[obj_num].obj_num == obj_num) {
+        return entries[obj_num];
+    }
+    const idx = lowerBoundObj(entries, obj_num);
+    if (idx < entries.len and entries[idx].obj_num == obj_num) {
+        return entries[idx];
+    }
+    return null;
+}
+
+fn lowerBoundObj(entries: []const XrefEntry, obj_num: u32) usize {
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (entries[mid].obj_num < obj_num) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn upperBoundObj(entries: []const XrefEntry, obj_num: u32) usize {
+    var lo: usize = 0;
+    var hi: usize = entries.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (entries[mid].obj_num <= obj_num) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/// Stable in-place merge of two adjacent sorted runs `items[0..mid]` and
+/// `items[mid..items.len]`. Recurses only on the smaller half so call depth
+/// stays bounded to O(log N) with zero heap allocation.
+fn inPlaceMerge(items_in: []XrefEntry, mid_in: usize) void {
+    var items = items_in;
+    var mid = mid_in;
+    while (mid > 0 and mid < items.len) {
+        if (items[mid - 1].obj_num <= items[mid].obj_num) return;
+        if (items.len == 2) {
+            std.mem.swap(XrefEntry, &items[0], &items[1]);
+            return;
+        }
+
+        var left_len: usize = undefined;
+        var left_mid: usize = undefined;
+        var right_start: usize = undefined;
+        var right_mid: usize = undefined;
+
+        if (mid >= items.len - mid) {
+            const q1 = mid / 2;
+            const q2 = mid + lowerBoundObj(items[mid..], items[q1].obj_num);
+            std.mem.rotate(XrefEntry, items[q1..q2], mid - q1);
+            const pivot = q1 + (q2 - mid);
+            left_len = pivot;
+            left_mid = q1;
+            right_start = pivot + 1;
+            right_mid = mid - q1 - 1;
+        } else {
+            const r_mid = (items.len - mid) / 2;
+            const q2 = mid + r_mid;
+            const q1 = upperBoundObj(items[0..mid], items[q2].obj_num);
+            std.mem.rotate(XrefEntry, items[q1 .. q2 + 1], mid - q1);
+            const pivot = q1 + r_mid;
+            left_len = pivot;
+            left_mid = q1;
+            right_start = pivot + 1;
+            right_mid = mid - q1;
+        }
+
+        const right_len = items.len - right_start;
+        if (left_len <= right_len) {
+            inPlaceMerge(items[0..left_len], left_mid);
+            items = items[right_start..];
+            mid = right_mid;
+        } else {
+            inPlaceMerge(items[right_start..], right_mid);
+            items = items[0..left_len];
+            mid = left_mid;
+        }
+    }
+}
+
+fn stableSortEntries(items: []XrefEntry) void {
+    var start: usize = 0;
+    while (start < items.len) : (start += 16) {
+        const end = @min(start + 16, items.len);
+        var i: usize = start + 1;
+        while (i < end) : (i += 1) {
+            const key = items[i];
+            var j = i;
+            while (j > start and items[j - 1].obj_num > key.obj_num) : (j -= 1) {
+                items[j] = items[j - 1];
+            }
+            items[j] = key;
+        }
+    }
+
+    var width: usize = 16;
+    while (width < items.len) : (width *= 2) {
+        var left: usize = 0;
+        while (left + width < items.len) : (left += width * 2) {
+            const right = @min(left + width * 2, items.len);
+            inPlaceMerge(items[left..right], width);
+        }
+    }
+}
+
+fn dedupSorted(entries: []XrefEntry) usize {
+    if (entries.len <= 1) return entries.len;
+    var write: usize = 1;
+    for (entries[1..]) |e| {
+        if (e.obj_num != entries[write - 1].obj_num) {
+            entries[write] = e;
+            write += 1;
+        }
+    }
+    return write;
 }
