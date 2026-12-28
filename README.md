@@ -9,7 +9,7 @@ embedded Cortex-M85 and host builds.
 Fetch in `build.zig.zon`:
 
 ```bash
-zig fetch --save https://github.com/bsikar/fw-pdf/archive/refs/heads/main.tar.gz
+zig fetch --save https://github.com/bsikar/fw-pdf/archive/refs/tags/v0.1.0.tar.gz
 ```
 
 Wire the module in `build.zig`:
