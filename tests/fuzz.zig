@@ -115,7 +115,7 @@ fn fuzzExerciseAll(input: []const u8) void {
 
     // 2. Exercise standalone filters, content stream, SFNT, ToUnicode, and DjVu
     _ = pdf.flate.inflateZlib(input, &out_buf) catch {};
-    _ = pdf.filters.decodeLzw(input, 1, &out_buf) catch {};
+    _ = pdf.filters.decodeLzw(input, true, &out_buf) catch {};
     _ = pdf.filters.decodeAscii85(input, &out_buf) catch {};
     _ = pdf.filters.decodeAsciiHex(input, &out_buf) catch {};
     _ = pdf.filters.decodeRunLength(input, &out_buf) catch {};

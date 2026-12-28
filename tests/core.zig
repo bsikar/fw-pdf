@@ -161,7 +161,7 @@ test "ASCIIHex, ASCII85, RunLength, Flate+Predictors, LZW, DCT, CCITT" {
     // LZWDecode (9-bit MSB: Clear=256, 'A'=65, 'B'=66, 258="AB", EOD=257)
     // Bits: 100000000 001000001 001000010 100000010 100000001 (45 bits -> 6 bytes)
     const lzw_in = [_]u8{ 0x80, 0x10, 0x48, 0x50, 0x28, 0x08 };
-    const lzw_out = try pdf.filters.decodeLzw(&lzw_in, 1, &out);
+    const lzw_out = try pdf.filters.decodeLzw(&lzw_in, true, &out);
     try testing.expectEqualStrings("ABAB", lzw_out);
 
     // DCTDecode baseline 8x8 grayscale JPEG
@@ -310,7 +310,7 @@ test "LZWDecode EarlyChange=0 mode" {
     // Bytes: 10000000 00010110 00001011 00110000 00101000 00001000
     const lzw_in = [_]u8{ 0x80, 0x16, 0x0B, 0x30, 0x28, 0x08 };
     var out: [32]u8 = undefined;
-    const dec = try pdf.filters.decodeLzw(&lzw_in, 0, &out);
+    const dec = try pdf.filters.decodeLzw(&lzw_in, false, &out);
     try testing.expectEqualStrings("XYXY", dec);
 }
 

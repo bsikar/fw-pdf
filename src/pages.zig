@@ -344,14 +344,14 @@ pub fn extractMetadata(doc: *const xref.Document, scratch: []u8) PdfError!Metada
     if (doc.info_ref) |iref| {
         const val = try doc.resolveObjNoDecrypt(iref, scratch);
         if (val.asDict()) |dict| {
-            readInfoField(doc, dict, "Title", iref, &meta.title.data, &meta.title.len);
-            readInfoField(doc, dict, "Author", iref, &meta.author.data, &meta.author.len);
-            readInfoField(doc, dict, "Subject", iref, &meta.subject.data, &meta.subject.len);
-            readInfoField(doc, dict, "Keywords", iref, &meta.keywords.data, &meta.keywords.len);
-            readInfoField(doc, dict, "Creator", iref, &meta.creator.data, &meta.creator.len);
-            readInfoField(doc, dict, "Producer", iref, &meta.producer.data, &meta.producer.len);
-            readInfoField(doc, dict, "CreationDate", iref, &meta.creation_date.data, &meta.creation_date.len);
-            readInfoField(doc, dict, "ModDate", iref, &meta.mod_date.data, &meta.mod_date.len);
+            meta.title.len = readInfoField(doc, dict, "Title", iref, &meta.title.data);
+            meta.author.len = readInfoField(doc, dict, "Author", iref, &meta.author.data);
+            meta.subject.len = readInfoField(doc, dict, "Subject", iref, &meta.subject.data);
+            meta.keywords.len = readInfoField(doc, dict, "Keywords", iref, &meta.keywords.data);
+            meta.creator.len = readInfoField(doc, dict, "Creator", iref, &meta.creator.data);
+            meta.producer.len = readInfoField(doc, dict, "Producer", iref, &meta.producer.data);
+            meta.creation_date.len = readInfoField(doc, dict, "CreationDate", iref, &meta.creation_date.data);
+            meta.mod_date.len = readInfoField(doc, dict, "ModDate", iref, &meta.mod_date.data);
         }
     }
 
@@ -398,14 +398,13 @@ fn readInfoField(
     key: []const u8,
     ref: lexer.ObjRef,
     out: []u8,
-    out_len: *usize,
-) void {
-    const v = (lexer.dictLookup(dict, key) catch return) orelse return;
-    const sv = v.asString() orelse return;
+) usize {
+    const v = (lexer.dictLookup(dict, key) catch return 0) orelse return 0;
+    const sv = v.asString() orelse return 0;
     var raw_buf: [256]u8 = undefined;
-    const raw = doc.decodeStringBytes(sv, ref.num, ref.gen, &raw_buf) catch return;
-    const utf8 = decodePdfTextString(raw, out) catch return;
-    out_len.* = utf8.len;
+    const raw = doc.decodeStringBytes(sv, ref.num, ref.gen, &raw_buf) catch return 0;
+    const utf8 = decodePdfTextString(raw, out) catch return 0;
+    return utf8.len;
 }
 
 pub fn extractXmpTag(xmp: []const u8, tag: []const u8) ?[]const u8 {

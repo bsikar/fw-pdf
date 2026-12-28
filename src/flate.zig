@@ -175,9 +175,9 @@ pub fn inflateRaw(src: []const u8, out: []u8) PdfError![]u8 {
     var lit_tbl: HuffTable(max_litlen_syms) = .{};
     var dist_tbl: HuffTable(max_dist_syms) = .{};
 
-    var is_final: u32 = 0;
-    while (is_final == 0) {
-        is_final = try br.readBits(1);
+    var is_final = false;
+    while (!is_final) {
+        is_final = (try br.readBits(1)) != 0;
         const btype = try br.readBits(2);
         switch (btype) {
             0 => try decodeStored(&br, out, &out_pos),
@@ -326,9 +326,9 @@ pub fn zlibCompressStored(src: []const u8, out: []u8) PdfError![]u8 {
     var pos: usize = 0;
     while (true) {
         const chunk = @min(src.len - pos, 65535);
-        const is_last: u8 = if (pos + chunk == src.len) 1 else 0;
+        const is_last = pos + chunk == src.len;
         if (w + 5 + chunk + 4 > out.len) return PdfError.BufferTooSmall;
-        out[w] = is_last;
+        out[w] = @intFromBool(is_last);
         const len16: u16 = @intCast(chunk);
         const nlen16: u16 = ~len16;
         out[w + 1] = @truncate(len16);
@@ -339,7 +339,7 @@ pub fn zlibCompressStored(src: []const u8, out: []u8) PdfError![]u8 {
         @memcpy(out[w .. w + chunk], src[pos .. pos + chunk]);
         w += chunk;
         pos += chunk;
-        if (is_last == 1) break;
+        if (is_last) break;
     }
 
     const chk = adler32(src);

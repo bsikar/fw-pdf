@@ -19,7 +19,7 @@ pub const PredictorParams = struct {
     colors: u32 = 1,
     bits_per_component: u32 = 8,
     columns: u32 = 1,
-    early_change: u32 = 1,
+    early_change: bool = true,
 };
 
 pub fn decodeAsciiHex(src: []const u8, out: []u8) PdfError![]u8 {
@@ -144,13 +144,12 @@ const LzwReader = struct {
     }
 };
 
-pub fn decodeLzw(src: []const u8, early_change: u32, out: []u8) PdfError![]u8 {
+pub fn decodeLzw(src: []const u8, early_change: bool, out: []u8) PdfError![]u8 {
     var prefix: [4096]u16 = undefined;
     var suffix: [4096]u8 = undefined;
     var stack: [4096]u8 = undefined;
 
     for (0..256) |i| {
-        prefix[i] = 0xFFFF;
         suffix[i] = @intCast(i);
     }
 
@@ -160,7 +159,7 @@ pub fn decodeLzw(src: []const u8, early_change: u32, out: []u8) PdfError![]u8 {
     var prev_code: ?u16 = null;
     var first_byte: u8 = 0;
     var w: usize = 0;
-    const early: u16 = if (early_change != 0) 1 else 0;
+    const early: u16 = @intFromBool(early_change);
 
     while (br.readCode(code_size)) |code| {
         if (code == 257) break;
@@ -314,7 +313,7 @@ fn parsePredictorParams(parms_dict: ?[]const u8) PdfError!PredictorParams {
         p.columns = u;
     };
     if (try lexer.dictLookup(d, "EarlyChange")) |v| if (v.asU32()) |u| {
-        p.early_change = u;
+        p.early_change = u != 0;
     };
     return p;
 }

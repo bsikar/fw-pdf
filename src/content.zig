@@ -94,36 +94,32 @@ pub const Path = struct {
     }
 
     pub fn bounds(self: *const Path, ctm: Matrix) Rect {
-        var r = Rect{};
-        var has_pt = false;
+        var r: ?Rect = null;
         for (self.ops[0..self.len]) |op| {
             switch (op.kind) {
                 .move_to, .line_to => {
                     const p = ctm.transformPoint(op.p0);
-                    r = expandRect(r, p, &has_pt);
+                    r = expandRect(r, p);
                 },
                 .curve_to => {
-                    r = expandRect(r, ctm.transformPoint(op.p0), &has_pt);
-                    r = expandRect(r, ctm.transformPoint(op.p1), &has_pt);
-                    r = expandRect(r, ctm.transformPoint(op.p2), &has_pt);
+                    r = expandRect(r, ctm.transformPoint(op.p0));
+                    r = expandRect(r, ctm.transformPoint(op.p1));
+                    r = expandRect(r, ctm.transformPoint(op.p2));
                 },
                 .close => {},
             }
         }
-        return r;
+        return r orelse Rect{};
     }
 };
 
-fn expandRect(r: Rect, p: Point, has_pt: *bool) Rect {
-    if (!has_pt.*) {
-        has_pt.* = true;
-        return .{ .x0 = p.x, .y0 = p.y, .x1 = p.x, .y1 = p.y };
-    }
+fn expandRect(r: ?Rect, p: Point) Rect {
+    const cur = r orelse return .{ .x0 = p.x, .y0 = p.y, .x1 = p.x, .y1 = p.y };
     return .{
-        .x0 = @min(r.x0, p.x),
-        .y0 = @min(r.y0, p.y),
-        .x1 = @max(r.x1, p.x),
-        .y1 = @max(r.y1, p.y),
+        .x0 = @min(cur.x0, p.x),
+        .y0 = @min(cur.y0, p.y),
+        .x1 = @max(cur.x1, p.x),
+        .y1 = @max(cur.y1, p.y),
     };
 }
 
