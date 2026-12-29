@@ -34,6 +34,7 @@ pub const DefaultXrefStorage = [1024]XrefEntry;
 
 pub const Document = struct {
     data: []const u8,
+    header_offset: usize = 0,
     version: PdfVersion = .{},
     entries: []XrefEntry,
     entry_count: usize = 0,
@@ -47,10 +48,11 @@ pub const Document = struct {
     sec: ?security.SecurityHandler = null,
 
     pub fn open(data: []const u8, entries_buf: []XrefEntry, scratch: []u8) PdfError!Document {
-        const version = try parseHeader(data);
+        const hdr = try parseHeaderWithOffset(data);
         var doc = Document{
             .data = data,
-            .version = version,
+            .header_offset = hdr.offset,
+            .version = hdr.version,
             .entries = entries_buf,
         };
 
@@ -74,7 +76,11 @@ pub const Document = struct {
         if (doc.root_ref == null) return PdfError.InvalidXref;
 
         // Initialize security handler if /Encrypt is present (try empty user password).
+        // Per ISO 32000 §7.5.7, /Encrypt shall not be stored in an ObjStm (and doing
+        // so would leave `doc.encrypt_dict` pointing into caller's ephemeral `scratch`).
         if (doc.encrypt_ref) |eref| {
+            const e_entry = doc.findEntry(eref.num) orelse return PdfError.ObjectNotFound;
+            if (e_entry.kind == .compressed) return PdfError.UnsupportedEncryption;
             const eval = try doc.resolveObjNoDecrypt(eref, scratch);
             if (eval.asDict()) |ed| doc.encrypt_dict = ed;
         }
@@ -105,22 +111,76 @@ pub const Document = struct {
         return findInSorted(self.entries[0..self.entry_count], obj_num);
     }
 
+    fn fileOffset(self: *const Document, raw_off: u64) PdfError!usize {
+        const rel = std.math.cast(usize, raw_off) orelse return PdfError.InvalidXref;
+        const abs = std.math.add(usize, self.header_offset, rel) catch return PdfError.InvalidXref;
+        if (abs >= self.data.len) return PdfError.InvalidXref;
+        return abs;
+    }
+
     fn loadXrefAt(self: *Document, loader: *XrefLoader, offset: u64, scratch: []u8) PdfError!?u64 {
-        if (offset >= self.data.len) return PdfError.InvalidXref;
-        var lex = lexer.Lexer.initAt(self.data, @intCast(offset));
+        const abs_off = try self.fileOffset(offset);
+        var lex = lexer.Lexer.initAt(self.data, abs_off);
         lex.skipWhitespaceAndComments();
         if (lex.pos >= self.data.len) return PdfError.InvalidXref;
 
         if (lex.pos + 4 <= self.data.len and std.mem.eql(u8, self.data[lex.pos .. lex.pos + 4], "xref")) {
             return self.loadClassicXref(loader, &lex, scratch);
         }
-        return self.loadXrefStream(loader, @intCast(offset), scratch);
+        return self.loadXrefStream(loader, abs_off, scratch);
     }
 
     fn loadClassicXref(self: *Document, loader: *XrefLoader, lex: *lexer.Lexer, scratch: []u8) PdfError!?u64 {
         const kw = try lex.nextToken();
         if (kw != .keyword or !std.mem.eql(u8, kw.keyword, "xref")) return PdfError.InvalidXref;
 
+        // First scan past subsections to locate `trailer` so that in PDF 1.5
+        // hybrid-reference files, `/XRefStm` entries are loaded first and take
+        // precedence over overlapping classic xref entries (ISO 32000-1 §7.5.8.4).
+        const subsections_start = lex.pos;
+        while (true) {
+            lex.skipWhitespaceAndComments();
+            if (lex.pos >= self.data.len) return PdfError.InvalidXref;
+            if (lex.pos + 7 <= self.data.len and std.mem.eql(u8, self.data[lex.pos .. lex.pos + 7], "trailer")) {
+                break;
+            }
+            const first_tok = try lex.nextToken();
+            const cnt_tok = try lex.nextToken();
+            _ = switch (first_tok) {
+                .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) n else return PdfError.InvalidXref,
+                else => return PdfError.InvalidXref,
+            };
+            const count: u32 = switch (cnt_tok) {
+                .integer => |n| if (n >= 0 and n <= 1_000_000) @intCast(n) else return PdfError.InvalidXref,
+                else => return PdfError.InvalidXref,
+            };
+            var i: u32 = 0;
+            while (i < count) : (i += 1) {
+                _ = try lex.nextToken();
+                _ = try lex.nextToken();
+                _ = try lex.nextToken();
+            }
+        }
+
+        const tr_kw = try lex.nextToken();
+        if (tr_kw != .keyword or !std.mem.eql(u8, tr_kw.keyword, "trailer")) return PdfError.InvalidXref;
+        const tr_val = try lex.parseValue(0);
+        const tr_dict = tr_val.asDict() orelse return PdfError.InvalidXref;
+        try self.applyTrailerDict(tr_dict);
+
+        // Hybrid-reference file: load /XRefStm BEFORE classic xref entries so it takes precedence.
+        if (try lexer.dictLookup(tr_dict, "XRefStm")) |xsv| {
+            if (xsv.asInt()) |xoff| {
+                if (xoff < 0) return PdfError.InvalidXref;
+                const xabs = try self.fileOffset(@intCast(xoff));
+                _ = try self.loadXrefStream(loader, xabs, scratch);
+            } else {
+                return PdfError.InvalidXref;
+            }
+        }
+
+        // Now rewind and insert classic xref subsections.
+        lex.pos = subsections_start;
         while (true) {
             lex.skipWhitespaceAndComments();
             if (lex.pos >= self.data.len) return PdfError.InvalidXref;
@@ -171,21 +231,6 @@ pub const Document = struct {
         }
         loader.commit();
 
-        const tr_kw = try lex.nextToken();
-        if (tr_kw != .keyword or !std.mem.eql(u8, tr_kw.keyword, "trailer")) return PdfError.InvalidXref;
-        const tr_val = try lex.parseValue(0);
-        const tr_dict = tr_val.asDict() orelse return PdfError.InvalidXref;
-        try self.applyTrailerDict(tr_dict);
-
-        // Hybrid-reference file: also load /XRefStm if present.
-        if (try lexer.dictLookup(tr_dict, "XRefStm")) |xsv| {
-            if (xsv.asInt()) |xoff| {
-                if (xoff >= 0 and @as(u64, @intCast(xoff)) < self.data.len) {
-                    _ = try self.loadXrefStream(loader, @intCast(xoff), scratch);
-                }
-            }
-        }
-
         if (try lexer.dictLookup(tr_dict, "Prev")) |pv| {
             if (pv.asInt()) |poff| {
                 if (poff >= 0) return @intCast(poff);
@@ -219,6 +264,7 @@ pub const Document = struct {
             if (n > 8) return PdfError.InvalidXref;
             w[i] = @intCast(n);
         }
+        if ((try w_it.next()) != null) return PdfError.InvalidXref;
         const row_size: usize = @as(usize, w[0]) + w[1] + w[2];
         if (row_size == 0) return PdfError.InvalidXref;
 
@@ -257,20 +303,25 @@ pub const Document = struct {
                 const f2: u64 = if (w[1] == 0) 0 else readBeUint(decoded[pos + w[0] .. pos + w[0] + w[1]]);
                 const f3: u64 = if (w[2] == 0) 0 else readBeUint(decoded[pos + w[0] + w[1] .. pos + row_size]);
                 pos += row_size;
-                const kind: EntryKind = switch (f1) {
-                    0 => .free,
-                    1 => .in_use,
-                    2 => .compressed,
-                    else => continue,
-                };
                 const obj_num = std.math.add(u32, first, i) catch return PdfError.InvalidXref;
-                if (f3 > std.math.maxInt(u16)) return PdfError.InvalidXref;
-                try loader.insert(.{
-                    .obj_num = obj_num,
-                    .kind = kind,
-                    .offset_or_stm = f2,
-                    .gen_or_index = @intCast(f3),
-                });
+                const entry: XrefEntry = switch (f1) {
+                    0 => blk: {
+                        if (f3 > std.math.maxInt(u16)) return PdfError.InvalidXref;
+                        break :blk .{ .obj_num = obj_num, .kind = .free, .offset_or_stm = f2, .gen_or_index = @intCast(f3) };
+                    },
+                    1 => blk: {
+                        if (f3 > std.math.maxInt(u16)) return PdfError.InvalidXref;
+                        break :blk .{ .obj_num = obj_num, .kind = .in_use, .offset_or_stm = f2, .gen_or_index = @intCast(f3) };
+                    },
+                    2 => blk: {
+                        if (f3 > std.math.maxInt(u16)) return PdfError.InvalidXref;
+                        break :blk .{ .obj_num = obj_num, .kind = .compressed, .offset_or_stm = f2, .gen_or_index = @intCast(f3) };
+                    },
+                    // ISO 32000-1 §7.5.8.3 Table 18: unknown type treated as null (free)
+                    // so older /Prev entries are shadowed rather than leaking through.
+                    else => .{ .obj_num = obj_num, .kind = .free, .offset_or_stm = 0, .gen_or_index = 0 },
+                };
+                try loader.insert(entry);
             }
         }
         loader.commit();
@@ -327,19 +378,37 @@ pub const Document = struct {
         switch (entry.kind) {
             .free => return .null_val,
             .in_use => {
-                if (entry.offset_or_stm >= self.data.len) return PdfError.InvalidXref;
-                const obj = try lexer.parseIndirectObject(self.data, @intCast(entry.offset_or_stm));
+                if (entry.gen_or_index != ref.gen) return .null_val;
+                const abs_off = try self.fileOffset(entry.offset_or_stm);
+                var obj = try lexer.parseIndirectObject(self.data, abs_off);
+                if (obj.num != ref.num or obj.gen != entry.gen_or_index) return PdfError.InvalidXref;
+                if (obj.value == .stream) {
+                    if (try lexer.dictLookup(obj.value.stream.dict_bytes, "Length")) |len_v| {
+                        if (len_v.asRef()) |len_ref| {
+                            if (!len_ref.eql(ref)) {
+                                const resolved_len = try self.resolveObjInner(len_ref, scratch, depth + 1);
+                                if (resolved_len.asU32()) |decl_len| {
+                                    obj = try lexer.parseIndirectObjectWithLength(self.data, abs_off, decl_len);
+                                }
+                            }
+                        }
+                    }
+                }
                 return obj.value;
             },
             .compressed => {
+                if (ref.gen != 0) return .null_val;
                 const stm_num = std.math.cast(u32, entry.offset_or_stm) orelse return PdfError.InvalidXref;
                 if (stm_num == ref.num) return PdfError.CycleDetected;
+                // ISO 32000 §7.5.7: an ObjStm itself cannot be stored inside another ObjStm.
+                const stm_entry = self.findEntry(stm_num) orelse return PdfError.ObjectNotFound;
+                if (stm_entry.kind != .in_use) return PdfError.InvalidXref;
                 const stm_val = try self.resolveObjInner(.{ .num = stm_num, .gen = 0 }, scratch, depth + 1);
                 const stm = switch (stm_val) {
                     .stream => |s| s,
                     else => return PdfError.InvalidXref,
                 };
-                return self.extractFromObjStm(stm, stm_num, entry.gen_or_index, scratch);
+                return self.extractFromObjStm(stm, stm_num, ref.num, entry.gen_or_index, scratch);
             },
         }
     }
@@ -348,9 +417,14 @@ pub const Document = struct {
         self: *const Document,
         stm: lexer.StreamVal,
         stm_num: u32,
+        expected_obj_num: u32,
         index: u16,
         scratch: []u8,
     ) PdfError!lexer.Value {
+        if (try lexer.dictLookup(stm.dict_bytes, "Type")) |tv| {
+            const tname = tv.asName() orelse return PdfError.InvalidXref;
+            if (!lexer.nameEql(tname, "ObjStm")) return PdfError.InvalidXref;
+        }
         const n_val = (try lexer.dictLookup(stm.dict_bytes, "N")) orelse return PdfError.InvalidXref;
         const first_val = (try lexer.dictLookup(stm.dict_bytes, "First")) orelse return PdfError.InvalidXref;
         const n_objs = n_val.asU32() orelse return PdfError.InvalidXref;
@@ -363,16 +437,22 @@ pub const Document = struct {
         if (first_off > raw_bytes.len) return PdfError.CorruptStream;
 
         var hdr_lex = lexer.Lexer.init(raw_bytes[0..first_off]);
+        var target_obj_num: u32 = 0;
         var target_rel: usize = 0;
         var i: u32 = 0;
         while (i <= index) : (i += 1) {
-            _ = try hdr_lex.nextToken(); // obj num
+            const num_tok = try hdr_lex.nextToken();
+            target_obj_num = switch (num_tok) {
+                .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) @intCast(n) else return PdfError.CorruptStream,
+                else => return PdfError.CorruptStream,
+            };
             const off_tok = try hdr_lex.nextToken();
             target_rel = switch (off_tok) {
                 .integer => |o| if (o >= 0 and o < raw_bytes.len) @intCast(o) else return PdfError.CorruptStream,
                 else => return PdfError.CorruptStream,
             };
         }
+        if (target_obj_num != expected_obj_num) return PdfError.InvalidXref;
         const abs_off = std.math.add(usize, first_off, target_rel) catch return PdfError.CorruptStream;
         if (abs_off >= raw_bytes.len) return PdfError.CorruptStream;
         var obj_lex = lexer.Lexer.initAt(raw_bytes, abs_off);
@@ -392,19 +472,74 @@ pub const Document = struct {
         var work = scratch;
         if (self.sec) |*handler| {
             // Skip decryption for XRef streams or unencrypted metadata streams.
-            const is_xref = if (try lexer.dictLookup(stm.dict_bytes, "Type")) |tv|
-                (if (tv.asName()) |n| lexer.nameEql(n, "XRef") else false)
-            else
-                false;
-            if (!is_xref) {
-                const min_work = std.math.add(usize, stm.raw_data.len, 64) catch return PdfError.BufferTooSmall;
-                if (work.len < min_work) return PdfError.BufferTooSmall;
-                const dec_cap = @min(work.len - 64, stm.raw_data.len + 32);
+            var skip_decrypt = false;
+            if (try lexer.dictLookup(stm.dict_bytes, "Type")) |tv| {
+                if (tv.asName()) |n| {
+                    if (lexer.nameEql(n, "XRef")) {
+                        skip_decrypt = true;
+                    } else if (!handler.params.encrypt_metadata and lexer.nameEql(n, "Metadata")) {
+                        skip_decrypt = true;
+                    }
+                }
+            }
+            if (!skip_decrypt) {
+                if (work.len < stm.raw_data.len) return PdfError.BufferTooSmall;
+                const dec_cap = stm.raw_data.len;
                 input = try handler.decryptStream(obj_num, gen, stm.raw_data, work[0..dec_cap]);
                 work = work[dec_cap..];
             }
         }
-        return filters.decodeStreamChain(input, stm.dict_bytes, out, work);
+        // Resolve indirect /Filter and /DecodeParms if present.
+        const raw_filter_val = (try lexer.dictLookup(stm.dict_bytes, "Filter")) orelse {
+            if (input.len > out.len) return PdfError.BufferTooSmall;
+            @memcpy(out[0..input.len], input);
+            return out[0..input.len];
+        };
+        const filter_val = try self.resolve(raw_filter_val, work);
+        work = types.scratchAfter(work, filter_val.backingSlice());
+        const parms_val: ?lexer.Value = if (try lexer.dictLookup(stm.dict_bytes, "DecodeParms")) |pv| blk: {
+            const rv = try self.resolve(pv, work);
+            work = types.scratchAfter(work, rv.backingSlice());
+            break :blk rv;
+        } else null;
+
+        var names: [8][]const u8 = undefined;
+        var parms: [8]?[]const u8 = @splat(null);
+        var count: usize = 0;
+        switch (filter_val) {
+            .name => |n| {
+                names[0] = n;
+                parms[0] = if (parms_val) |pv| pv.asDict() else null;
+                count = 1;
+            },
+            .array => |arr| {
+                var it = lexer.ArrayIter.init(arr);
+                while (try it.next()) |item| {
+                    if (count >= names.len) return PdfError.LimitExceeded;
+                    const ritem = try self.resolve(item, work);
+                    work = types.scratchAfter(work, ritem.backingSlice());
+                    names[count] = ritem.asName() orelse return PdfError.InvalidSyntax;
+                    count += 1;
+                }
+                if (parms_val) |pv| {
+                    if (pv.asArray()) |parr| {
+                        var pit = lexer.ArrayIter.init(parr);
+                        var pi: usize = 0;
+                        while (try pit.next()) |pitem| : (pi += 1) {
+                            if (pi < count) {
+                                const rp = try self.resolve(pitem, work);
+                                work = types.scratchAfter(work, rp.backingSlice());
+                                parms[pi] = rp.asDict();
+                            }
+                        }
+                    } else if (pv.asDict()) |pd| {
+                        if (count > 0) parms[0] = pd;
+                    }
+                }
+            },
+            else => return PdfError.InvalidSyntax,
+        }
+        return filters.decodeFilterList(input, names[0..count], parms[0..count], out, work);
     }
 
     pub fn decodeStringBytes(
@@ -414,16 +549,22 @@ pub const Document = struct {
         gen: u16,
         out: []u8,
     ) PdfError![]u8 {
+        const raw = try sv.decode(out);
         if (self.sec) |*handler| {
-            var tmp: [512]u8 = undefined;
-            const raw = try sv.decode(&tmp);
+            // ISO 32000 §7.5.7 / §7.6.2: objects inside an ObjStm are already
+            // decrypted as part of the ObjStm stream and must not be decrypted again.
+            if (self.findEntry(obj_num)) |ent| {
+                if (ent.kind == .compressed) return raw;
+            }
             return handler.decryptString(obj_num, gen, raw, out);
         }
-        return sv.decode(out);
+        return raw;
     }
 };
 
-pub fn parseHeader(data: []const u8) PdfError!PdfVersion {
+const HeaderInfo = struct { version: PdfVersion, offset: usize };
+
+fn parseHeaderWithOffset(data: []const u8) PdfError!HeaderInfo {
     const scan_len = @min(data.len, 1024);
     const pos = std.mem.indexOf(u8, data[0..scan_len], "%PDF-") orelse return PdfError.InvalidHeader;
     if (pos + 8 > data.len) return PdfError.InvalidHeader;
@@ -434,7 +575,11 @@ pub fn parseHeader(data: []const u8) PdfError!PdfVersion {
     const major: u8 = maj - '0';
     const minor: u8 = min - '0';
     if (major == 2 and minor > 0) return PdfError.UnsupportedVersion;
-    return .{ .major = major, .minor = minor };
+    return .{ .version = .{ .major = major, .minor = minor }, .offset = pos };
+}
+
+pub fn parseHeader(data: []const u8) PdfError!PdfVersion {
+    return (try parseHeaderWithOffset(data)).version;
 }
 
 pub fn findStartXref(data: []const u8) PdfError!u64 {

@@ -155,6 +155,7 @@ pub const RenderSink = struct {
 pub const Interpreter = struct {
     gstack: [max_gstack]GraphicsState = undefined,
     gtop: usize = 0,
+    gstack_overflow: u32 = 0,
     path: Path = .{},
     pending_clip: bool = false,
     in_text: bool = false,
@@ -174,9 +175,14 @@ pub const Interpreter = struct {
     }
 
     pub fn execute(self: *Interpreter, stream: []const u8, sink: RenderSink) PdfError!void {
+        var budget: usize = 200_000;
+        return self.executeWithBudget(stream, sink, &budget);
+    }
+
+    pub fn executeWithBudget(self: *Interpreter, stream: []const u8, sink: RenderSink, ops_budget: *usize) PdfError!void {
         var lex = lexer.Lexer.init(stream);
-        var ops_guard: usize = 0;
-        while (ops_guard < 200_000) : (ops_guard += 1) {
+        while (ops_budget.* > 0) {
+            ops_budget.* -= 1;
             lex.skipWhitespaceAndComments();
             if (lex.pos >= lex.data.len) break;
 
@@ -227,9 +233,15 @@ pub const Interpreter = struct {
             if (self.gtop + 1 < max_gstack) {
                 self.gstack[self.gtop + 1] = self.gstack[self.gtop];
                 self.gtop += 1;
+            } else {
+                self.gstack_overflow +|= 1;
             }
         } else if (std.mem.eql(u8, op, "Q")) {
-            if (self.gtop > 0) self.gtop -= 1;
+            if (self.gstack_overflow > 0) {
+                self.gstack_overflow -= 1;
+            } else if (self.gtop > 0) {
+                self.gtop -= 1;
+            }
         } else if (std.mem.eql(u8, op, "cm") and self.op_len >= 6) {
             const m = Matrix{
                 .a = self.numAt(0),
@@ -239,7 +251,8 @@ pub const Interpreter = struct {
                 .e = self.numAt(4),
                 .f = self.numAt(5),
             };
-            st.ctm = m.multiply(st.ctm);
+            const next = m.multiply(st.ctm);
+            if (next.isFinite()) st.ctm = next;
         } else if (std.mem.eql(u8, op, "w") and self.op_len >= 1) {
             st.line_width = @max(0.0, self.numAt(0));
         } else if (std.mem.eql(u8, op, "J") and self.op_len >= 1) {
@@ -342,16 +355,22 @@ pub const Interpreter = struct {
             st.rise = self.numAt(0);
         } else if (std.mem.eql(u8, op, "Td") and self.op_len >= 2) {
             const t = Matrix.translate(self.numAt(0), self.numAt(1));
-            self.text_line_matrix = t.multiply(self.text_line_matrix);
-            self.text_matrix = self.text_line_matrix;
+            const next = t.multiply(self.text_line_matrix);
+            if (next.isFinite()) {
+                self.text_line_matrix = next;
+                self.text_matrix = next;
+            }
         } else if (std.mem.eql(u8, op, "TD") and self.op_len >= 2) {
             const ty = self.numAt(1);
             st.leading = -ty;
             const t = Matrix.translate(self.numAt(0), ty);
-            self.text_line_matrix = t.multiply(self.text_line_matrix);
-            self.text_matrix = self.text_line_matrix;
+            const next = t.multiply(self.text_line_matrix);
+            if (next.isFinite()) {
+                self.text_line_matrix = next;
+                self.text_matrix = next;
+            }
         } else if (std.mem.eql(u8, op, "Tm") and self.op_len >= 6) {
-            self.text_matrix = .{
+            const next = Matrix{
                 .a = self.numAt(0),
                 .b = self.numAt(1),
                 .c = self.numAt(2),
@@ -359,11 +378,17 @@ pub const Interpreter = struct {
                 .e = self.numAt(4),
                 .f = self.numAt(5),
             };
-            self.text_line_matrix = self.text_matrix;
+            if (next.isFinite()) {
+                self.text_matrix = next;
+                self.text_line_matrix = next;
+            }
         } else if (std.mem.eql(u8, op, "T*")) {
             const t = Matrix.translate(0, -st.leading);
-            self.text_line_matrix = t.multiply(self.text_line_matrix);
-            self.text_matrix = self.text_line_matrix;
+            const next = t.multiply(self.text_line_matrix);
+            if (next.isFinite()) {
+                self.text_line_matrix = next;
+                self.text_matrix = next;
+            }
         } else if (std.mem.eql(u8, op, "Tj") and self.op_len >= 1) {
             if (self.operands[0].asString()) |sv| self.emitTextString(sv, sink);
         } else if (std.mem.eql(u8, op, "'") and self.op_len >= 1) {
@@ -388,9 +413,17 @@ pub const Interpreter = struct {
     }
 
     fn colorFromOperands(self: *const Interpreter) Color {
-        if (self.op_len >= 4) return Color.fromCmyk(self.numAt(0), self.numAt(1), self.numAt(2), self.numAt(3));
-        if (self.op_len >= 3) return Color.fromRgb(self.numAt(0), self.numAt(1), self.numAt(2));
-        if (self.op_len >= 1) return Color.fromGray(self.numAt(0));
+        var nums: [4]f32 = .{ 0, 0, 0, 0 };
+        var n_cnt: usize = 0;
+        for (self.operands[0..self.op_len]) |v| {
+            if (v.asF32()) |f| {
+                if (n_cnt < 4) nums[n_cnt] = f;
+                n_cnt += 1;
+            }
+        }
+        if (n_cnt >= 4) return Color.fromCmyk(nums[0], nums[1], nums[2], nums[3]);
+        if (n_cnt >= 3) return Color.fromRgb(nums[0], nums[1], nums[2]);
+        if (n_cnt >= 1) return Color.fromGray(nums[0]);
         return Color.black;
     }
 
@@ -404,13 +437,125 @@ pub const Interpreter = struct {
         self.path.clear();
     }
 
-    fn emitTextString(self: *Interpreter, sv: lexer.StringVal, sink: RenderSink) void {
-        var buf: [512]u8 = undefined;
-        const decoded = sv.decode(&buf) catch return;
+    fn emitTextChunk(self: *Interpreter, chunk: []const u8, sink: RenderSink) void {
+        if (chunk.len == 0) return;
         const st = self.state();
         if (sink.onTextRun) |cb| {
-            const adv = cb(sink.ctx, st, self.text_matrix, decoded);
-            self.text_matrix = Matrix.translate(adv, 0).multiply(self.text_matrix);
+            const adv = cb(sink.ctx, st, self.text_matrix, chunk);
+            if (std.math.isFinite(adv)) {
+                const next = Matrix.translate(adv, 0).multiply(self.text_matrix);
+                if (next.isFinite()) self.text_matrix = next;
+            }
+        }
+    }
+
+    fn emitTextString(self: *Interpreter, sv: lexer.StringVal, sink: RenderSink) void {
+        var buf: [512]u8 = undefined;
+        if (sv.decode(&buf)) |decoded| {
+            self.emitTextChunk(decoded, sink);
+            return;
+        } else |err| {
+            if (err != PdfError.BufferTooSmall) return;
+        }
+        // Stream-decode arbitrarily long text strings in even-sized 512B chunks so
+        // 2-byte CID/UTF-16 character codes never split across chunk boundaries.
+        switch (sv.kind) {
+            .hex => {
+                var w: usize = 0;
+                var hi_nib: ?u4 = null;
+                for (sv.raw) |c| {
+                    if (lexer.isWhitespace(c)) continue;
+                    const nib = lexer.hexVal(c) orelse return;
+                    if (hi_nib) |hi| {
+                        buf[w] = (@as(u8, hi) << 4) | nib;
+                        w += 1;
+                        hi_nib = null;
+                        if (w == buf.len) {
+                            self.emitTextChunk(buf[0..w], sink);
+                            w = 0;
+                        }
+                    } else {
+                        hi_nib = nib;
+                    }
+                }
+                if (hi_nib) |hi| {
+                    buf[w] = @as(u8, hi) << 4;
+                    w += 1;
+                }
+                self.emitTextChunk(buf[0..w], sink);
+            },
+            .literal => {
+                var i: usize = 0;
+                var w: usize = 0;
+                while (i < sv.raw.len) {
+                    const c = sv.raw[i];
+                    var emit_byte: ?u8 = null;
+                    if (c == '\\') {
+                        i += 1;
+                        if (i >= sv.raw.len) break;
+                        const esc = sv.raw[i];
+                        switch (esc) {
+                            'n' => {
+                                emit_byte = '\n';
+                                i += 1;
+                            },
+                            'r' => {
+                                emit_byte = '\r';
+                                i += 1;
+                            },
+                            't' => {
+                                emit_byte = '\t';
+                                i += 1;
+                            },
+                            'b' => {
+                                emit_byte = 0x08;
+                                i += 1;
+                            },
+                            'f' => {
+                                emit_byte = 0x0C;
+                                i += 1;
+                            },
+                            '\r' => {
+                                i += 1;
+                                if (i < sv.raw.len and sv.raw[i] == '\n') i += 1;
+                            },
+                            '\n' => {
+                                i += 1;
+                            },
+                            '0'...'7' => {
+                                var val: u16 = esc - '0';
+                                i += 1;
+                                var digits: u8 = 1;
+                                while (digits < 3 and i < sv.raw.len and sv.raw[i] >= '0' and sv.raw[i] <= '7') : (digits += 1) {
+                                    val = (val << 3) | (sv.raw[i] - '0');
+                                    i += 1;
+                                }
+                                emit_byte = @truncate(val);
+                            },
+                            else => {
+                                emit_byte = esc;
+                                i += 1;
+                            },
+                        }
+                    } else if (c == '\r') {
+                        emit_byte = '\n';
+                        i += 1;
+                        if (i < sv.raw.len and sv.raw[i] == '\n') i += 1;
+                    } else {
+                        emit_byte = c;
+                        i += 1;
+                    }
+                    if (emit_byte) |b| {
+                        buf[w] = b;
+                        w += 1;
+                        if (w == buf.len) {
+                            self.emitTextChunk(buf[0..w], sink);
+                            w = 0;
+                        }
+                    }
+                }
+                self.emitTextChunk(buf[0..w], sink);
+            },
         }
     }
 
@@ -422,18 +567,37 @@ pub const Interpreter = struct {
                 self.emitTextString(sv, sink);
             } else if (elem.asF32()) |adj| {
                 const tx = -(adj / 1000.0) * st.font_size * (st.horiz_scale / 100.0);
-                self.text_matrix = Matrix.translate(tx, 0).multiply(self.text_matrix);
+                if (std.math.isFinite(tx)) {
+                    const next = Matrix.translate(tx, 0).multiply(self.text_matrix);
+                    if (next.isFinite()) self.text_matrix = next;
+                }
             }
         }
     }
 
+    fn findKeywordToken(data: []const u8, start: usize, kw: []const u8) ?usize {
+        var pos = start;
+        while (std.mem.indexOfPos(u8, data, pos, kw)) |idx| {
+            const before_ok = idx == 0 or lexer.isWhitespace(data[idx - 1]) or lexer.isDelimiter(data[idx - 1]);
+            const after = idx + kw.len;
+            const after_ok = after >= data.len or lexer.isWhitespace(data[after]) or lexer.isDelimiter(data[after]);
+            if (before_ok and after_ok) return idx;
+            pos = idx + 1;
+        }
+        return null;
+    }
+
     fn handleInlineImage(self: *Interpreter, lex: *lexer.Lexer, sink: RenderSink) void {
         const dict_start = lex.pos;
-        const id_pos = std.mem.indexOfPos(u8, lex.data, dict_start, "ID") orelse return;
+        const id_pos = findKeywordToken(lex.data, dict_start, "ID") orelse {
+            lex.pos = lex.data.len;
+            return;
+        };
         const dict_bytes = lex.data[dict_start..id_pos];
         var img_start = id_pos + 2;
         if (img_start < lex.data.len and lexer.isWhitespace(lex.data[img_start])) img_start += 1;
-        const ei_pos = std.mem.indexOfPos(u8, lex.data, img_start, "EI") orelse {
+        const ei_pos = findKeywordToken(lex.data, img_start, "EI") orelse
+            std.mem.indexOfPos(u8, lex.data, img_start, "EI") orelse {
             lex.pos = lex.data.len;
             return;
         };

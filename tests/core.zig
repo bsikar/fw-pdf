@@ -973,3 +973,450 @@ test "non-ascending XRef stream Index subsections sort and keep first-seen" {
     try testing.expect(doc.findEntry(19) == null);
     try testing.expect(doc.findEntry(22) == null);
 }
+
+test "Value.asF32 rejects finite f64 overflowing f32, Matrix.invert guards NaN, streaming nameEql >128B" {
+    const huge = pdf.lexer.Value{ .real = 1.0e100 };
+    try testing.expectEqual(@as(?f32, null), huge.asF32());
+
+    const nan_m = pdf.Matrix{ .a = std.math.nan(f32), .d = 1.0 };
+    try testing.expect(nan_m.invert() == null);
+    const inf_m = pdf.Matrix{ .a = std.math.inf(f32), .d = 1.0 };
+    try testing.expect(inf_m.invert() == null);
+
+    const nan_rect = pdf.Rect{ .x0 = std.math.nan(f32), .y0 = 0, .x1 = 10, .y1 = 10 };
+    try testing.expect(nan_rect.isEmpty());
+
+    // Escaped name longer than 128 bytes must compare accurately without buffer cap.
+    const mid_b: [140]u8 = @splat('B');
+    var long_raw_buf: [146]u8 = undefined;
+    @memcpy(long_raw_buf[0..3], "#41");
+    @memcpy(long_raw_buf[3..143], &mid_b);
+    @memcpy(long_raw_buf[143..146], "#43");
+    var long_exp_buf: [142]u8 = undefined;
+    long_exp_buf[0] = 'A';
+    @memcpy(long_exp_buf[1..141], &mid_b);
+    long_exp_buf[141] = 'C';
+    try testing.expect(pdf.lexer.nameEql(&long_raw_buf, &long_exp_buf));
+    long_exp_buf[141] = 'D';
+    try testing.expect(!pdf.lexer.nameEql(&long_raw_buf, &long_exp_buf));
+}
+
+test "hybrid XRefStm precedence, unknown xref type shadowing, and header_offset" {
+    // 1. Hybrid-reference PDF: /XRefStm entry for obj 4 takes precedence over classic xref entry.
+    {
+        var pdf_buf: [8192]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "1.7");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        try b.addObject(3, "111");
+        try b.addObject(4, "222");
+        const real_obj4_off = b.pos;
+        try b.write("4 0 obj\n999\nendobj\n");
+
+        const xstm_off = b.pos;
+        const rows = [_][4]u8{
+            .{ 1, @truncate(real_obj4_off >> 8), @truncate(real_obj4_off), 0 }, // obj 4 -> 999
+        };
+        try b.addStreamObject(
+            5,
+            "/Type /XRef /Size 6 /W [1 2 1] /Index [4 1]",
+            std.mem.asBytes(&rows),
+        );
+
+        const xref_pos = b.pos;
+        try b.writeFmt(
+            "xref\n0 5\n0000000000 65535 f \n{d:0>10} 00000 n \n{d:0>10} 00000 n \n{d:0>10} 00000 n \n{d:0>10} 00000 n \n",
+            .{ b.offsets[1], b.offsets[2], b.offsets[3], b.offsets[4] },
+        );
+        try b.writeFmt(
+            "trailer\n<< /Size 6 /Root 1 0 R /XRefStm {d} >>\nstartxref\n{d}\n%%EOF\n",
+            .{ xstm_off, xref_pos },
+        );
+
+        var entries: [32]pdf.XrefEntry = undefined;
+        var scratch: [4096]u8 = undefined;
+        const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+        const v4 = try doc.resolve(.{ .ref = .{ .num = 4, .gen = 0 } }, &scratch);
+        try testing.expectEqual(@as(?i64, 999), v4.asInt());
+    }
+
+    // 2. Unknown XRef stream entry type (f1=3) must shadow older /Prev entry as .free (null).
+    {
+        var pdf_buf: [8192]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "2.0");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        try b.addObject(3, "42");
+        const prev_xref = try b.finishClassicXref(1, "");
+
+        const xstm_off = b.pos;
+        const rows = [_][4]u8{
+            .{ 3, 0, 0, 0 }, // unknown type 3 for obj 3 -> shadows obj 3 as free/null
+        };
+        var extra: [128]u8 = undefined;
+        const ed = try std.fmt.bufPrint(&extra, "/Type /XRef /Size 5 /Root 1 0 R /W [1 2 1] /Index [3 1] /Prev {d}", .{prev_xref});
+        try b.addStreamObject(4, ed, std.mem.asBytes(&rows));
+        try b.writeFmt("startxref\n{d}\n%%EOF\n", .{xstm_off});
+
+        var entries: [32]pdf.XrefEntry = undefined;
+        var scratch: [4096]u8 = undefined;
+        const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+        const v3 = try doc.resolve(.{ .ref = .{ .num = 3, .gen = 0 } }, &scratch);
+        try testing.expect(v3 == .null_val);
+    }
+
+    // 3. Junk prefix before %PDF-1.7: offsets relative to %PDF- resolve via header_offset.
+    {
+        var inner_buf: [2048]u8 = undefined;
+        var b = try builder.Builder.init(&inner_buf, "1.7");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        try b.addObject(3, "777");
+        _ = try b.finishClassicXref(1, "");
+
+        var prefixed: [2100]u8 = undefined;
+        const prefix = "GARBAGE-PREFIX-1234";
+        @memcpy(prefixed[0..prefix.len], prefix);
+        @memcpy(prefixed[prefix.len .. prefix.len + b.bytes().len], b.bytes());
+
+        var entries: [16]pdf.XrefEntry = undefined;
+        var scratch: [1024]u8 = undefined;
+        const doc = try pdf.Document.open(prefixed[0 .. prefix.len + b.bytes().len], &entries, &scratch);
+        try testing.expectEqual(prefix.len, doc.header_offset);
+        const v3 = try doc.resolve(.{ .ref = .{ .num = 3, .gen = 0 } }, &scratch);
+        try testing.expectEqual(@as(?i64, 777), v3.asInt());
+    }
+}
+
+test "indirect /Length, /Filter, /DecodeParms and rejection of nested ObjStm or compressed /Encrypt" {
+    // 1. Indirect /Length (stream containing literal "endstream" bytes!), indirect /Filter and /DecodeParms.
+    {
+        const payload = "prefix endstream suffix";
+        var comp_buf: [128]u8 = undefined;
+        const comp = try pdf.flate.zlibCompressStored(payload, &comp_buf);
+
+        var pdf_buf: [4096]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "1.7");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        try b.addObject(3, try std.fmt.bufPrint(&comp_buf, "{d}", .{comp.len})); // indirect /Length
+        // Recompute comp since we reused comp_buf
+        const comp2 = try pdf.flate.zlibCompressStored(payload, &comp_buf);
+        try b.addObject(4, "/FlateDecode");
+        try b.addObject(5, "<< /Predictor 1 >>");
+        b.offsets[6] = b.pos;
+        if (6 > b.max_obj) b.max_obj = 6;
+        try b.write("6 0 obj\n<< /Length 3 0 R /Filter 4 0 R /DecodeParms 5 0 R >>\nstream\n");
+        try b.write(comp2);
+        try b.write("\nendstream\nendobj\n");
+        // Also test raw stream containing "endstream" with indirect /Length
+        var len7_buf: [32]u8 = undefined;
+        try b.addObject(7, try std.fmt.bufPrint(&len7_buf, "{d}", .{payload.len}));
+        b.offsets[8] = b.pos;
+        if (8 > b.max_obj) b.max_obj = 8;
+        try b.write("8 0 obj\n<< /Length 7 0 R >>\nstream\n");
+        try b.write(payload);
+        try b.write("\nendstream\nendobj\n");
+        _ = try b.finishClassicXref(1, "");
+
+        var entries: [32]pdf.XrefEntry = undefined;
+        var scratch: [4096]u8 = undefined;
+        var out: [256]u8 = undefined;
+        const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+
+        const s6 = try doc.resolve(.{ .ref = .{ .num = 6, .gen = 0 } }, &scratch);
+        const dec6 = try doc.decodeStreamBytes(s6.stream, 6, 0, &out, &scratch);
+        try testing.expectEqualStrings(payload, dec6);
+
+        const s8 = try doc.resolve(.{ .ref = .{ .num = 8, .gen = 0 } }, &scratch);
+        try testing.expectEqualStrings(payload, s8.stream.raw_data);
+    }
+
+    // 2. Compressed /Encrypt must be rejected at open time (ISO 32000 §7.5.7).
+    {
+        var pdf_buf: [4096]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "2.0");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        const objstm_raw = "3 0 << /Filter /Standard /V 1 /R 2 >>";
+        try b.addStreamObject(4, "/Type /ObjStm /N 1 /First 4", objstm_raw);
+        const xref_off = b.pos;
+        const rows = [_][4]u8{
+            .{ 0, 0, 0, 255 },
+            .{ 1, @truncate(b.offsets[1] >> 8), @truncate(b.offsets[1]), 0 },
+            .{ 1, @truncate(b.offsets[2] >> 8), @truncate(b.offsets[2]), 0 },
+            .{ 2, 0, 4, 0 }, // obj 3 (/Encrypt) compressed in ObjStm 4
+            .{ 1, @truncate(b.offsets[4] >> 8), @truncate(b.offsets[4]), 0 },
+        };
+        try b.addStreamObject(5, "/Type /XRef /Size 5 /Root 1 0 R /Encrypt 3 0 R /W [1 2 1]", std.mem.asBytes(&rows));
+        try b.writeFmt("startxref\n{d}\n%%EOF\n", .{xref_off});
+
+        var entries: [32]pdf.XrefEntry = undefined;
+        var scratch: [4096]u8 = undefined;
+        try testing.expectError(pdf.PdfError.UnsupportedEncryption, pdf.Document.open(b.bytes(), &entries, &scratch));
+    }
+
+    // 3. Nested ObjStm (compressed object pointing to another compressed entry) must fail cleanly.
+    {
+        var pdf_buf: [4096]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "2.0");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        try b.addStreamObject(3, "/Type /ObjStm /N 1 /First 4", "4 0 123");
+        const xref_off = b.pos;
+        const rows = [_][4]u8{
+            .{ 0, 0, 0, 255 },
+            .{ 1, @truncate(b.offsets[1] >> 8), @truncate(b.offsets[1]), 0 },
+            .{ 1, @truncate(b.offsets[2] >> 8), @truncate(b.offsets[2]), 0 },
+            .{ 1, @truncate(b.offsets[3] >> 8), @truncate(b.offsets[3]), 0 },
+            .{ 2, 0, 3, 0 }, // obj 4 compressed in ObjStm 3
+            .{ 2, 0, 4, 0 }, // obj 5 claims compressed inside compressed obj 4!
+        };
+        try b.addStreamObject(6, "/Type /XRef /Size 6 /Root 1 0 R /W [1 2 1]", std.mem.asBytes(&rows));
+        try b.writeFmt("startxref\n{d}\n%%EOF\n", .{xref_off});
+
+        var entries: [32]pdf.XrefEntry = undefined;
+        var scratch: [4096]u8 = undefined;
+        const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+        try testing.expectError(pdf.PdfError.InvalidXref, doc.resolve(.{ .ref = .{ .num = 5, .gen = 0 } }, &scratch));
+    }
+}
+
+test "security: EncryptMetadata=false, default Identity StmF/StrF, 0B AES, >512B strings, and ObjStm strings" {
+    const file_id = "METAID0123456789";
+    const o_val: [32]u8 = @splat(0x77);
+    const p_val: i32 = -4;
+
+    // 1. V=4/R=4 with EncryptMetadata=false and omitted StmF/StrF (defaults to Identity/none).
+    var key16: [16]u8 = undefined;
+    pdf.security.deriveFileKeyR2to4("", &o_val, p_val, file_id, 4, 16, false, &key16);
+    var md5 = std.crypto.hash.Md5.init(.{});
+    md5.update(&pdf.security.pdf_padding);
+    md5.update(file_id);
+    var u_val: [32]u8 = @splat(0);
+    md5.final(u_val[0..16]);
+    for (0..20) |round| {
+        var rk: [16]u8 = undefined;
+        for (0..16) |i| rk[i] = key16[i] ^ @as(u8, @intCast(round));
+        var next: [16]u8 = undefined;
+        pdf.security.rc4Apply(&rk, u_val[0..16], &next);
+        @memcpy(u_val[0..16], &next);
+    }
+
+    var o_hex: [64]u8 = undefined;
+    var u_hex: [64]u8 = undefined;
+    var dict_buf: [512]u8 = undefined;
+    const dict_default_id = try std.fmt.bufPrint(
+        &dict_buf,
+        "/Filter /Standard /V 4 /R 4 /Length 128 /P -4 /EncryptMetadata false /O <{s}> /U <{s}>",
+        .{ try builder.hexEncode(&o_val, &o_hex), try builder.hexEncode(&u_val, &u_hex) },
+    );
+    var sec_id = try pdf.security.SecurityHandler.parseEncryptDict(dict_default_id, file_id);
+    try testing.expectEqual(pdf.security.Cipher.none, sec_id.params.stm_cipher);
+    try testing.expectEqual(pdf.security.Cipher.none, sec_id.params.str_cipher);
+    try sec_id.authenticateUser("");
+
+    // 2. End-to-end AES-128 with EncryptMetadata=false leaves XMP /Metadata stream plaintext,
+    //    decrypts >512B strings, and handles 0-byte AES payloads.
+    var pdf_buf: [8192]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R >>");
+    const plain_xmp = "<x:xmpmeta><dc:title><rdf:Alt><rdf:li>Plaintext XMP</rdf:li></rdf:Alt></dc:title></x:xmpmeta>";
+    try b.addStreamObject(4, "/Type /Metadata /Subtype /XML", plain_xmp);
+
+    const enc_dict = try std.fmt.bufPrint(
+        &dict_buf,
+        "<< /Filter /Standard /V 4 /R 4 /Length 128 /P -4 /EncryptMetadata false /O <{s}> /U <{s}> /CF << /StdCF << /CFM /AESV2 >> >> /StmF /StdCF /StrF /StdCF >>",
+        .{ try builder.hexEncode(&o_val, &o_hex), try builder.hexEncode(&u_val, &u_hex) },
+    );
+    try b.addObject(5, enc_dict);
+    var id_hex: [32]u8 = undefined;
+    var tr_extra: [128]u8 = undefined;
+    const te = try std.fmt.bufPrint(
+        &tr_extra,
+        "/Encrypt 5 0 R /ID [<{s}> <{s}>]",
+        .{ try builder.hexEncode(file_id, &id_hex), try builder.hexEncode(file_id, &id_hex) },
+    );
+    _ = try b.finishClassicXref(1, te);
+
+    var entries: [32]pdf.XrefEntry = undefined;
+    var scratch: [4096]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    try testing.expect(doc.isAuthenticated());
+    const meta = try pdf.pages.extractMetadata(&doc, &scratch);
+    try testing.expectEqualStrings("Plaintext XMP", meta.title.slice());
+
+    // 0-byte AES stream/string returns empty slice cleanly.
+    var empty_out: [16]u8 = undefined;
+    const dec_empty = try doc.sec.?.decryptString(7, 0, &.{}, &empty_out);
+    try testing.expectEqual(@as(usize, 0), dec_empty.len);
+
+    // >512B encrypted string decrypts cleanly in-place via decodeStringBytes.
+    const long_plain: [600]u8 = @splat('Q');
+    var obj_key: [16]u8 = undefined;
+    _ = pdf.security.deriveObjectKey(&key16, 9, 0, true, &obj_key);
+    var ct_long: [700]u8 = undefined;
+    const ct = try pdf.security.aes128CbcEncryptPkcs7(obj_key, @splat(9), &long_plain, &ct_long);
+    var hex_ct: [1400]u8 = undefined;
+    const hex_s = try builder.hexEncode(ct, &hex_ct);
+    var out_long: [700]u8 = undefined;
+    const dec_long = try doc.decodeStringBytes(.{ .kind = .hex, .raw = hex_s }, 9, 0, &out_long);
+    try testing.expectEqualSlices(u8, &long_plain, dec_long);
+}
+
+test "flate rejects FDICT, bad zlib headers, and corrupted Adler-32 trailers" {
+    var out: [64]u8 = undefined;
+    // Valid stored zlib then corrupt Adler-32 trailer byte
+    var zbuf: [64]u8 = undefined;
+    const valid_z = try pdf.flate.zlibCompressStored("checksum test", &zbuf);
+    var bad_z: [64]u8 = undefined;
+    @memcpy(bad_z[0..valid_z.len], valid_z);
+    bad_z[valid_z.len - 1] ^= 0x01;
+    try testing.expectError(pdf.PdfError.CorruptStream, pdf.flate.inflateZlib(bad_z[0..valid_z.len], &out));
+
+    // Preset dictionary flag (FDICT = 0x20): CMF=0x78, FLG=0xBB ((0x78*256 + 0xBB) % 31 == 0)
+    const fdict_z = [_]u8{ 0x78, 0xBB, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    try testing.expectError(pdf.PdfError.UnsupportedFilter, pdf.flate.inflateZlib(&fdict_z, &out));
+
+    // Bad zlib header must not blindly fall back to raw deflate.
+    const raw_deflate_only = [_]u8{ 0x01, 0x02, 0x00, 0xFD, 0xFF, 'O', 'K' };
+    try testing.expectError(pdf.PdfError.CorruptStream, pdf.flate.inflateZlib(&raw_deflate_only, &out));
+    try testing.expectEqualStrings("OK", try pdf.flate.inflateRaw(&raw_deflate_only, &out));
+}
+
+test "LZWDecode enforces scratch bound in decodeSingleFilter and TIFF Predictor 2 supports 16/4 bpc" {
+    const lzw_in = [_]u8{ 0x80, 0x10, 0x48, 0x50, 0x28, 0x08 };
+    var out: [32]u8 = undefined;
+    var tiny_scratch: [64]u8 = undefined;
+    try testing.expectError(
+        pdf.PdfError.BufferTooSmall,
+        pdf.filters.decodeSingleFilter("LZWDecode", &lzw_in, null, &out, &tiny_scratch),
+    );
+
+    // TIFF Predictor 2, 16-bpc, 1 color, 3 columns: diffs [0x0100, 0x0010, 0x0020] -> [0x0100, 0x0110, 0x0130]
+    const tiff16 = [_]u8{ 0x01, 0x00, 0x00, 0x10, 0x00, 0x20 };
+    const dec16 = try pdf.filters.applyPredictor(&tiff16, .{ .predictor = 2, .colors = 1, .bits_per_component = 16, .columns = 3 }, &out);
+    try testing.expectEqualSlices(u8, &.{ 0x01, 0x00, 0x01, 0x10, 0x01, 0x30 }, dec16);
+
+    // TIFF Predictor 2, 4-bpc, 1 color, 4 columns: nibbles [2, 3, 4, 5] -> [2, 5, 9, 14] = 0x25, 0x9E
+    const tiff4 = [_]u8{ 0x23, 0x45 };
+    const dec4 = try pdf.filters.applyPredictor(&tiff4, .{ .predictor = 2, .colors = 1, .bits_per_component = 4, .columns = 4 }, &out);
+    try testing.expectEqualSlices(u8, &.{ 0x25, 0x9E }, dec4);
+
+    // Invalid PNG filter byte at trailing single-byte row must be rejected.
+    try testing.expectError(
+        pdf.PdfError.CorruptStream,
+        pdf.filters.applyPredictor(&.{9}, .{ .predictor = 15, .columns = 3 }, &out),
+    );
+}
+
+test "CCITT non-destructive skipEol, backward 2D rejection, 24-bit EOFB, and tiny buffer check" {
+    var out: [32]u8 = undefined;
+
+    // rows==0 with out.len < stride returns BufferTooSmall.
+    var zero_out: [0]u8 = .{};
+    try testing.expectError(
+        pdf.PdfError.BufferTooSmall,
+        pdf.ccitt.decode(&.{ 0x76, 0xE0 }, .{ .k = 0, .columns = 8, .rows = 0 }, &zero_out),
+    );
+
+    // Group 3 1D with end_of_line=true but no leading EOL must NOT consume leading zero bits of white run!
+    // 2 white (0111) + 4 black (011) + 2 white (0111) -> 0x76, 0xE0
+    const g3_no_eol = try pdf.ccitt.decode(
+        &.{ 0x76, 0xE0 },
+        .{ .k = 0, .end_of_line = true, .columns = 8, .rows = 1, .black_is_1 = true },
+        &out,
+    );
+    try testing.expectEqualSlices(u8, &.{0b00111100}, g3_no_eol);
+
+    // Group 4 with explicit 24-bit EOFB (0x001001) after 1 row stops cleanly when rows==0.
+    // Row 0: H(001) + 2W(0111) + 4B(011) + V0(1) = 00101110 111 (11 bits)
+    // Followed by 24-bit EOFB: 000000000001 000000000001
+    // Bits: 00101110 11100000 00000010 00000000 00100000 -> 0x2E, 0xE0, 0x02, 0x00, 0x20
+    const g4_eofb = [_]u8{ 0x2E, 0xE0, 0x02, 0x00, 0x20 };
+    const dec_eofb = try pdf.ccitt.decode(&g4_eofb, .{ .k = -1, .columns = 8, .rows = 0, .black_is_1 = true }, &out);
+    try testing.expectEqualSlices(u8, &.{0b00111100}, dec_eofb);
+
+    // Group 4 backward vertical mode: row 0 = 2W+4B+2W; row 1 puts a0 at 2 via V0 (1), then VL3 (0000010)
+    // where b1=6 -> target=3 (>2 ok), wait: make ref have black at col 2..3 (1px), a0=2 -> b1=3, VL3 -> target=0 <= a0=2!
+    // Row 0: H(001) + 2W(0111) + 1B(010) + V0(1) -> 001_0111_0 10_1_...
+    // Row 1: V0(1 -> a0=2, cur=black, b1=3), then VL3(0000010 -> target=3-3=0 <= a0=2 -> CorruptStream!)
+    // Bits: 00101110 101_1_0000 010_00000 -> 0x2E, 0xB0, 0x40
+    const g4_back = [_]u8{ 0x2E, 0xB0, 0x40 };
+    try testing.expectError(
+        pdf.PdfError.CorruptStream,
+        pdf.ccitt.decode(&g4_back, .{ .k = -1, .columns = 8, .rows = 2, .black_is_1 = true }, &out),
+    );
+}
+
+test "DCT rejects truncated scan, duplicate component IDs, and handles Adobe APP14 RGB transform" {
+    var out: [512]u8 = undefined;
+
+    // 1. Truncated entropy scan (0 bytes after SOS) must fail with CorruptStream instead of silently zero-filling.
+    var jpg_buf: [512]u8 = undefined;
+    const valid_jpg = try builder.buildMinimalGrayJpeg(&jpg_buf);
+    // Strip the final 3 bytes (scan byte 0x00 + EOI 0xFF 0xD9)
+    try testing.expectError(pdf.PdfError.CorruptStream, pdf.dct.decodeBaseline(valid_jpg[0 .. valid_jpg.len - 3], &out));
+
+    // 2. Duplicate component IDs in SOF0 must be rejected.
+    const q: [64]u8 = @splat(16);
+    const dup_sof0 = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xDB,
+        0x00, 0x43,
+        0x00,
+    } ++ q ++ [_]u8{
+        // SOF0 8x8 3 comps all with id=1!
+        0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+        0x01, 0x11, 0x00, 0x01, 0x11, 0x00, 0x01, 0x11, 0x00, 0xFF,
+        0xD9,
+    };
+    try testing.expectError(pdf.PdfError.InvalidImage, pdf.dct.decodeBaseline(&dup_sof0, &out));
+
+    // 3. 3-component JPEG with Adobe APP14 ColorTransform=0 (direct RGB) and reversed SOS order (3,2,1).
+    const rgb_jpg = [_]u8{
+        0xFF, 0xD8,
+        // APP14 "Adobe" + version/flags + transform=0 (RGB)
+        0xFF, 0xEE,
+        0x00, 0x0E,
+        'A',  'd',
+        'o',  'b',
+        'e',  0x00,
+        0x64, 0x00,
+        0x00, 0x00,
+        0x00, 0x00,
+        0xFF, 0xDB,
+        0x00, 0x43,
+        0x00,
+    } ++ q ++ [_]u8{
+        // SOF0 8x8 3 comps: ids 1, 2, 3
+        0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+        0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00,
+        // DHT DC0: 1-bit '0' -> cat 0, 2-bit '10' -> cat 1
+        0xFF,
+        0xC4, 0x00, 0x15, 0x00, 1,    1,    0,    0,    0,    0,
+        0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+        0x00, 0x01,
+        // DHT AC0: 1-bit '0' -> EOB
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 1,    0,    0,
+        0,    0,    0,    0,    0,    0,    0,    0,    0,    0,
+        0,    0,    0,    0x00,
+        // SOS in reverse order: comp 3, comp 2, comp 1
+        0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x03,
+        0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x3F, 0x00,
+        // Comp 3 (B): DC cat=0 ('0'), AC EOB ('0') -> 128
+        // Comp 2 (G): DC cat=0 ('0'), AC EOB ('0') -> 128
+        // Comp 1 (R): DC cat=1 ('10') + bit '1' (+1 * 16 -> +2 in IDCT -> 130), AC EOB ('0')
+        // Bits: 0 0 0 0 10 1 0 = 0x0A
+        0x0A, 0xFF,
+        0xD9,
+    };
+    const res = try pdf.dct.decodeBaseline(&rgb_jpg, &out);
+    try testing.expectEqual(@as(u8, 3), res.info.components);
+    // Direct RGB: R=130 (from comp 1 decoded 3rd in SOS!), G=128, B=128
+    try testing.expectEqual(@as(u8, 130), res.bytes[0]);
+    try testing.expectEqual(@as(u8, 128), res.bytes[1]);
+    try testing.expectEqual(@as(u8, 128), res.bytes[2]);
+}

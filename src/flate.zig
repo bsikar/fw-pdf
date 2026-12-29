@@ -148,28 +148,36 @@ pub fn adler32(data: []const u8) u32 {
     return (s2 << 16) | s1;
 }
 
-/// Decompresses an RFC 1950 zlib stream (or falls back to raw DEFLATE).
+/// Decompresses an RFC 1950 zlib stream, rejecting preset dictionaries (FDICT)
+/// and verifying the trailing Adler-32 checksum.
 pub fn inflateZlib(src: []const u8, out: []u8) PdfError![]u8 {
-    if (src.len >= 2) {
-        const cmf = src[0];
-        const flg = src[1];
-        const cm = cmf & 0x0F;
-        const cinfo = cmf >> 4;
-        const check = (@as(u16, cmf) * 256 + flg) % 31;
-        if (cm == 8 and cinfo <= 7 and check == 0) {
-            var start: usize = 2;
-            if ((flg & 0x20) != 0) {
-                if (src.len < 6) return PdfError.CorruptStream;
-                start = 6;
-            }
-            return inflateRaw(src[start..], out);
-        }
-    }
-    return inflateRaw(src, out);
+    if (src.len < 6) return PdfError.CorruptStream;
+    const cmf = src[0];
+    const flg = src[1];
+    const cm = cmf & 0x0F;
+    const cinfo = cmf >> 4;
+    const check = (@as(u16, cmf) * 256 + flg) % 31;
+    if (cm != 8 or cinfo > 7 or check != 0) return PdfError.CorruptStream;
+    if ((flg & 0x20) != 0) return PdfError.UnsupportedFilter;
+
+    var br = BitReader{ .data = src[2..] };
+    const plain = try inflateRawFromReader(&br, out);
+    br.alignToByte();
+    const b0 = try br.readAlignedByte();
+    const b1 = try br.readAlignedByte();
+    const b2 = try br.readAlignedByte();
+    const b3 = try br.readAlignedByte();
+    const expected = (@as(u32, b0) << 24) | (@as(u32, b1) << 16) | (@as(u32, b2) << 8) | b3;
+    if (expected != adler32(plain)) return PdfError.CorruptStream;
+    return plain;
 }
 
 pub fn inflateRaw(src: []const u8, out: []u8) PdfError![]u8 {
     var br = BitReader{ .data = src };
+    return inflateRawFromReader(&br, out);
+}
+
+fn inflateRawFromReader(br: *BitReader, out: []u8) PdfError![]u8 {
     var out_pos: usize = 0;
 
     var lit_tbl: HuffTable(max_litlen_syms) = .{};
@@ -180,14 +188,14 @@ pub fn inflateRaw(src: []const u8, out: []u8) PdfError![]u8 {
         is_final = (try br.readBits(1)) != 0;
         const btype = try br.readBits(2);
         switch (btype) {
-            0 => try decodeStored(&br, out, &out_pos),
+            0 => try decodeStored(br, out, &out_pos),
             1 => {
                 try buildFixedTables(&lit_tbl, &dist_tbl);
-                try decodeHuffmanBlock(&br, &lit_tbl, &dist_tbl, out, &out_pos);
+                try decodeHuffmanBlock(br, &lit_tbl, &dist_tbl, out, &out_pos);
             },
             2 => {
-                try readDynamicTables(&br, &lit_tbl, &dist_tbl);
-                try decodeHuffmanBlock(&br, &lit_tbl, &dist_tbl, out, &out_pos);
+                try readDynamicTables(br, &lit_tbl, &dist_tbl);
+                try decodeHuffmanBlock(br, &lit_tbl, &dist_tbl, out, &out_pos);
             },
             else => return PdfError.CorruptStream,
         }
@@ -204,7 +212,7 @@ fn decodeStored(br: *BitReader, out: []u8, out_pos: *usize) PdfError!void {
     const len: u16 = @as(u16, lo) | (@as(u16, hi) << 8);
     const nlen: u16 = @as(u16, nlo) | (@as(u16, nhi) << 8);
     if (len != ~nlen) return PdfError.CorruptStream;
-    if (out_pos.* + len > out.len) return PdfError.BufferTooSmall;
+    if (len > out.len - out_pos.*) return PdfError.BufferTooSmall;
     var i: usize = 0;
     while (i < len) : (i += 1) {
         out[out_pos.*] = try br.readAlignedByte();
@@ -304,7 +312,7 @@ fn decodeHuffmanBlock(
             const extra_d = try br.readBits(dist_extra[dist_sym]);
             const dist: usize = @as(usize, dist_base[dist_sym]) + extra_d;
             if (dist == 0 or dist > out_pos.*) return PdfError.CorruptStream;
-            if (out_pos.* + match_len > out.len) return PdfError.BufferTooSmall;
+            if (match_len > out.len - out_pos.*) return PdfError.BufferTooSmall;
 
             var k: usize = 0;
             while (k < match_len) : (k += 1) {
@@ -327,7 +335,7 @@ pub fn zlibCompressStored(src: []const u8, out: []u8) PdfError![]u8 {
     while (true) {
         const chunk = @min(src.len - pos, 65535);
         const is_last = pos + chunk == src.len;
-        if (w + 5 + chunk + 4 > out.len) return PdfError.BufferTooSmall;
+        if (5 + chunk + 4 > out.len - w) return PdfError.BufferTooSmall;
         out[w] = @intFromBool(is_last);
         const len16: u16 = @intCast(chunk);
         const nlen16: u16 = ~len16;

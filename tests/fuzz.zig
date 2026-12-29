@@ -113,28 +113,55 @@ fn fuzzExerciseAll(input: []const u8) void {
         } else |_| {}
     } else |_| {}
 
-    // 2. Exercise standalone filters, content stream, SFNT, ToUnicode, and DjVu
+    // 2. Exercise standalone filters, content stream, SFNT, ToUnicode, Security, and DjVu
     _ = pdf.flate.inflateZlib(input, &out_buf) catch {};
+    _ = pdf.flate.inflateRaw(input, &out_buf) catch {};
     _ = pdf.filters.decodeLzw(input, true, &out_buf) catch {};
+    _ = pdf.filters.decodeLzw(input, false, &out_buf) catch {};
     _ = pdf.filters.decodeAscii85(input, &out_buf) catch {};
     _ = pdf.filters.decodeAsciiHex(input, &out_buf) catch {};
     _ = pdf.filters.decodeRunLength(input, &out_buf) catch {};
+    _ = pdf.filters.applyPredictor(input, .{ .predictor = 2, .colors = 1, .bits_per_component = 8, .columns = 4 }, &out_buf) catch {};
+    _ = pdf.filters.applyPredictor(input, .{ .predictor = 2, .colors = 1, .bits_per_component = 16, .columns = 4 }, &out_buf) catch {};
+    _ = pdf.filters.applyPredictor(input, .{ .predictor = 15, .colors = 1, .bits_per_component = 8, .columns = 4 }, &out_buf) catch {};
     _ = pdf.dct.decodeBaseline(input, &out_buf) catch {};
     _ = pdf.ccitt.decode(input, .{ .k = -1, .columns = 32, .rows = 8 }, &out_buf) catch {};
-    _ = pdf.SfntMetrics.parse(input) catch {};
+    _ = pdf.ccitt.decode(input, .{ .k = 0, .columns = 32, .rows = 8, .end_of_line = true }, &out_buf) catch {};
+    _ = pdf.ccitt.decode(input, .{ .k = 2, .columns = 32, .rows = 8, .encoded_byte_align = true }, &out_buf) catch {};
+    if (pdf.SfntMetrics.parse(input)) |sfnt| {
+        _ = sfnt.glyphForCodepoint('A');
+        _ = sfnt.glyphForCodepoint(0x1F4D6);
+        _ = sfnt.advanceWidth1000(0);
+        _ = sfnt.advanceWidth1000(65535);
+    } else |_| {}
     _ = pdf.font.Type1CffInfo.parse(input) catch {};
-    _ = pdf.ToUnicodeCMap.parse(input);
+    const cmap = pdf.ToUnicodeCMap.parse(input);
+    _ = cmap.lookup(0);
+    _ = cmap.lookup(1);
+    _ = cmap.lookup(0xFFFF);
+    _ = cmap.lookup(std.math.maxInt(u32));
+
+    if (pdf.security.SecurityHandler.parseEncryptDict(input, "0123456789ABCDEF")) |sec_val| {
+        var sec = sec_val;
+        sec.authenticateUser("") catch {};
+    } else |_| {}
 
     var interp = pdf.content.Interpreter.init(pdf.Matrix.identity);
     var dummy: u8 = 0;
     interp.execute(input, .{ .ctx = &dummy }) catch {};
 
-    if (pdf.DjVuDocument.open(input)) |dj| {
-        var px: [16 * 16]u8 = undefined;
-        if (pdf.BandCanvas.init(&px, 16, 0, 16, 16)) |c| {
-            var canvas = c;
+    var dj_px: [16 * 16]u8 = undefined;
+    if (pdf.BandCanvas.init(&dj_px, 16, 0, 16, 16)) |c| {
+        var canvas = c;
+        if (pdf.DjVuDocument.open(input)) |dj| {
             dj.renderPageBand(0, &canvas, &scratch) catch {};
         } else |_| {}
+        pdf.djvu.decodeJb2ToBand(input, 16, 16, &canvas, &scratch) catch {};
+        pdf.djvu.decodeIw44ToBand(input, &canvas, &scratch) catch {};
+        var scanner = pdf.PageLayoutScanner.init(16, 16, 240);
+        scanner.scanBand(canvas);
+        _ = scanner.computeCrop(2);
+        _ = scanner.detectArticleColumns(2);
     } else |_| {}
 }
 
@@ -211,6 +238,90 @@ test "BandCanvas fillRect handles extreme i32 coordinates without overflow or Do
     try std.testing.expect(!high_canvas.inBand(0, std.math.maxInt(i32)));
     try std.testing.expect(!high_canvas.inBand(0, 0));
     high_canvas.fillRect(0, std.math.maxInt(i32), 64, 16, 12);
+    // fillPath / blitImage / decodeIw44ToBand on high band_y must not panic on @intCast.
+    var p = pdf.content.Path{};
+    p.appendRect(0, 0, 64, 64);
+    pdf.raster.fillPath(&high_canvas, &p, pdf.Matrix.identity, .{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 64 }, 0, false);
+    pdf.raster.blitImage(&high_canvas, &.{0}, 1, 1, 8, 1, pdf.Matrix.scale(64, 64), .{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 64 });
+    // band_y > page_height must be rejected.
+    try std.testing.expectError(pdf.PdfError.InvalidImage, pdf.BandCanvas.init(&pixels, 64, 65, 16, 64));
+}
+
+test "cyclic Form XObject graph is rejected with CycleDetected" {
+    var pdf_buf: [4096]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 64 64] >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Fm1 5 0 R >> >> >>");
+    try b.addStreamObject(4, "", "/Fm1 Do");
+    try b.addStreamObject(5, "/Type /XObject /Subtype /Form /BBox [0 0 64 64] /Resources << /XObject << /Fm2 6 0 R >> >>", "/Fm2 Do");
+    try b.addStreamObject(6, "/Type /XObject /Subtype /Form /BBox [0 0 64 64] /Resources << /XObject << /Fm1 5 0 R >> >>", "/Fm1 Do");
+    _ = try b.finishClassicXref(1, "");
+
+    var entries: [32]pdf.XrefEntry = undefined;
+    var content_buf: [1024]u8 = undefined;
+    var scratch: [4096]u8 = undefined;
+    var px: [64 * 64]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+    var canvas = try pdf.BandCanvas.init(&px, 64, 0, 64, 64);
+    try std.testing.expectError(pdf.PdfError.CycleDetected, pdf.renderPageBand(&doc, pg, &canvas, &content_buf, &scratch));
+
+    var text_out: [64]u8 = undefined;
+    try std.testing.expectError(pdf.PdfError.CycleDetected, pdf.extractReflowText(&doc, pg, &text_out, &content_buf, &scratch));
+}
+
+test "large page tree > 260 pages succeeds without 256-node LimitExceeded" {
+    const alloc = testing.allocator;
+    const num_pages: u32 = 270;
+    var pdf_buf = try alloc.alloc(u8, 128 * 1024);
+    defer alloc.free(pdf_buf);
+    var pos: usize = 0;
+
+    const append = struct {
+        fn s(buf: []u8, p: *usize, txt: []const u8) !void {
+            @memcpy(buf[p.* .. p.* + txt.len], txt);
+            p.* += txt.len;
+        }
+        fn f(buf: []u8, p: *usize, comptime fmt: []const u8, args: anytype) !void {
+            const out = try std.fmt.bufPrint(buf[p.*..], fmt, args);
+            p.* += out.len;
+        }
+    };
+
+    var offs = try alloc.alloc(usize, num_pages + 3);
+    defer alloc.free(offs);
+    @memset(offs, 0);
+
+    try append.s(pdf_buf, &pos, "%PDF-1.7\n");
+    offs[1] = pos;
+    try append.s(pdf_buf, &pos, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    offs[2] = pos;
+    try append.s(pdf_buf, &pos, "2 0 obj\n<< /Type /Pages /MediaBox [0 0 100 100] /Kids [");
+    var i: u32 = 0;
+    while (i < num_pages) : (i += 1) {
+        try append.f(pdf_buf, &pos, "{d} 0 R ", .{3 + i});
+    }
+    try append.f(pdf_buf, &pos, "] /Count {d} >>\nendobj\n", .{num_pages});
+    i = 0;
+    while (i < num_pages) : (i += 1) {
+        offs[3 + i] = pos;
+        try append.f(pdf_buf, &pos, "{d} 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n", .{3 + i});
+    }
+    const xref_off = pos;
+    try append.f(pdf_buf, &pos, "xref\n0 {d}\n0000000000 65535 f \n", .{num_pages + 3});
+    for (1..num_pages + 3) |obj_i| {
+        try append.f(pdf_buf, &pos, "{d:0>10} 00000 n \n", .{offs[obj_i]});
+    }
+    try append.f(pdf_buf, &pos, "trailer\n<< /Size {d} /Root 1 0 R >>\nstartxref\n{d}\n%%EOF\n", .{ num_pages + 3, xref_off });
+
+    const entries = try alloc.alloc(pdf.XrefEntry, num_pages + 3);
+    defer alloc.free(entries);
+    var scratch: [2048]u8 = undefined;
+    const doc = try pdf.Document.open(pdf_buf[0..pos], entries, &scratch);
+    try testing.expectEqual(num_pages, try pdf.pages.countPages(&doc, &scratch));
+    const last_pg = try pdf.pages.getPage(&doc, num_pages - 1, &scratch);
+    try testing.expectEqual(num_pages - 1, last_pg.page_index);
 }
 
 test "strokePath and fillPath survive NaN transforms and huge line widths" {
