@@ -144,15 +144,18 @@ const LzwReader = struct {
     }
 };
 
-pub fn decodeLzw(src: []const u8, early_change: bool, out: []u8) PdfError![]u8 {
-    var prefix: [4096]u16 = undefined;
-    var suffix: [4096]u8 = undefined;
-    var stack: [4096]u8 = undefined;
+const lzw_table_entries: usize = 4096 - 256;
 
-    for (0..256) |i| {
-        suffix[i] = @intCast(i);
-    }
+/// Minimum caller scratch bytes required by `decodeLzwWithScratch` (prefix + suffix + alignment).
+pub const lzw_scratch_min: usize = lzw_table_entries * @sizeOf(u16) + lzw_table_entries + (@alignOf(u16) - 1);
 
+fn decodeLzwCore(
+    src: []const u8,
+    early_change: bool,
+    out: []u8,
+    prefix: *[lzw_table_entries]u16,
+    suffix: *[lzw_table_entries]u8,
+) PdfError![]u8 {
     var br = LzwReader{ .data = src };
     var code_size: u5 = 9;
     var next_code: u16 = 258;
@@ -174,7 +177,8 @@ pub fn decodeLzw(src: []const u8, early_change: bool, out: []u8) PdfError![]u8 {
         var cur: u16 = code;
         if (code == next_code) {
             if (prev_code == null) return PdfError.CorruptStream;
-            stack[sp] = first_byte;
+            if (sp >= out.len - w) return PdfError.BufferTooSmall;
+            out[w + sp] = first_byte;
             sp += 1;
             cur = prev_code.?;
         } else if (code > next_code) {
@@ -183,28 +187,27 @@ pub fn decodeLzw(src: []const u8, early_change: bool, out: []u8) PdfError![]u8 {
 
         var chain: usize = 0;
         while (cur >= 256) {
-            if (sp >= stack.len or chain >= 4096) return PdfError.CorruptStream;
-            stack[sp] = suffix[cur];
+            if (chain >= 4096) return PdfError.CorruptStream;
+            if (sp >= out.len - w) return PdfError.BufferTooSmall;
+            const slot = cur - 256;
+            out[w + sp] = suffix[slot];
             sp += 1;
-            cur = prefix[cur];
+            cur = prefix[slot];
             chain += 1;
         }
         first_byte = @intCast(cur);
-        if (sp >= stack.len) return PdfError.CorruptStream;
-        stack[sp] = first_byte;
+        if (sp >= out.len - w) return PdfError.BufferTooSmall;
+        out[w + sp] = first_byte;
         sp += 1;
 
-        if (w + sp > out.len) return PdfError.BufferTooSmall;
-        while (sp > 0) {
-            sp -= 1;
-            out[w] = stack[sp];
-            w += 1;
-        }
+        std.mem.reverse(u8, out[w .. w + sp]);
+        w += sp;
 
         if (prev_code) |pc| {
             if (next_code < 4096) {
-                prefix[next_code] = pc;
-                suffix[next_code] = first_byte;
+                const slot = next_code - 256;
+                prefix[slot] = pc;
+                suffix[slot] = first_byte;
                 next_code += 1;
                 const limit: u16 = (@as(u16, 1) << @intCast(code_size)) - early;
                 if (next_code == limit and code_size < 12) {
@@ -215,6 +218,29 @@ pub fn decodeLzw(src: []const u8, early_change: bool, out: []u8) PdfError![]u8 {
         prev_code = code;
     }
     return out[0..w];
+}
+
+/// Decodes LZW using caller-supplied `scratch` (at least `lzw_scratch_min` bytes)
+/// so the decoder allocates zero large tables on the stack.
+pub fn decodeLzwWithScratch(src: []const u8, early_change: bool, out: []u8, scratch: []u8) PdfError![]u8 {
+    const align_bytes = @alignOf(u16);
+    const misalign = @intFromPtr(scratch.ptr) % align_bytes;
+    const pad: usize = if (misalign == 0) 0 else align_bytes - misalign;
+    const prefix_bytes = lzw_table_entries * @sizeOf(u16);
+    const total_need = prefix_bytes + lzw_table_entries;
+    if (pad > scratch.len or total_need > scratch.len - pad) return PdfError.BufferTooSmall;
+
+    const aligned_ptr: [*]align(@alignOf(u16)) u8 = @alignCast(scratch.ptr + pad);
+    const prefix_slice = std.mem.bytesAsSlice(u16, aligned_ptr[0..prefix_bytes]);
+    const prefix: *[lzw_table_entries]u16 = @ptrCast(prefix_slice.ptr);
+    const suffix: *[lzw_table_entries]u8 = @ptrCast(scratch[pad + prefix_bytes ..][0..lzw_table_entries].ptr);
+    return decodeLzwCore(src, early_change, out, prefix, suffix);
+}
+
+pub fn decodeLzw(src: []const u8, early_change: bool, out: []u8) PdfError![]u8 {
+    var prefix: [lzw_table_entries]u16 = undefined;
+    var suffix: [lzw_table_entries]u8 = undefined;
+    return decodeLzwCore(src, early_change, out, &prefix, &suffix);
 }
 
 fn paeth(a: u8, b: u8, c: u8) u8 {
@@ -372,9 +398,15 @@ pub fn decodeSingleFilter(
     if (lexer.nameEql(name, "LZWDecode") or lexer.nameEql(name, "LZW")) {
         const pred = try parsePredictorParams(parms_dict);
         if (pred.predictor <= 1) {
-            return decodeLzw(src, pred.early_change, out);
+            if (scratch.len >= lzw_scratch_min) {
+                return decodeLzwWithScratch(src, pred.early_change, out, scratch);
+            }
+            return @call(.never_inline, decodeLzw, .{ src, pred.early_change, out });
         }
-        const raw = try decodeLzw(src, pred.early_change, scratch);
+        const raw = if (scratch.len > lzw_scratch_min + 64) blk: {
+            const split = scratch.len - lzw_scratch_min;
+            break :blk try decodeLzwWithScratch(src, pred.early_change, scratch[0..split], scratch[split..]);
+        } else try @call(.never_inline, decodeLzw, .{ src, pred.early_change, scratch });
         return applyPredictor(raw, pred, out);
     }
     if (lexer.nameEql(name, "DCTDecode") or lexer.nameEql(name, "DCT")) {

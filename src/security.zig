@@ -351,55 +351,86 @@ pub fn hashR6(password: []const u8, salt: *const [8]u8, user_key: []const u8) [3
         h.final(k[0..32]);
     }
 
-    // Max single K1 block = 127 + 64 + 48 = 239 bytes; x64 = 15296 bytes.
-    var k1_buf: [64 * 240]u8 = undefined;
-    var e_buf: [64 * 240]u8 = undefined;
+    const StreamHash = union(enum) {
+        sha256: Sha256,
+        sha384: Sha384,
+        sha512: Sha512,
+
+        fn update(self: *@This(), data: []const u8) void {
+            switch (self.*) {
+                .sha256 => |*h| h.update(data),
+                .sha384 => |*h| h.update(data),
+                .sha512 => |*h| h.update(data),
+            }
+        }
+    };
+
+    // Single K1 unit is at most 127 + 64 + 48 = 239 bytes; stream 64 repetitions
+    // through AES-128-CBC and SHA-256/384/512 one 16-byte block at a time.
+    var unit: [127 + 64 + 48]u8 = undefined;
 
     var round: u32 = 0;
     while (round < 256) : (round += 1) {
         const unit_len = pwd.len + key_len + ukey.len;
-        const total_len = unit_len * 64;
-        var off: usize = 0;
-        for (0..64) |_| {
-            @memcpy(k1_buf[off .. off + pwd.len], pwd);
-            off += pwd.len;
-            @memcpy(k1_buf[off .. off + key_len], k[0..key_len]);
-            off += key_len;
-            @memcpy(k1_buf[off .. off + ukey.len], ukey);
-            off += ukey.len;
-        }
+        @memcpy(unit[0..pwd.len], pwd);
+        @memcpy(unit[pwd.len .. pwd.len + key_len], k[0..key_len]);
+        @memcpy(unit[pwd.len + key_len .. unit_len], ukey);
 
-        // AES-128-CBC encrypt K1 with key K[0..16], IV K[16..32]
+        // Total length is 64 * unit_len bytes = 4 * unit_len AES blocks.
+        const total_blocks = unit_len * 4;
         const ctx = Aes128.initEnc(k[0..16].*);
         var iv = k[16..32].*;
-        var bpos: usize = 0;
-        while (bpos < total_len) : (bpos += 16) {
+        var u_off: usize = 0;
+        var hasher: StreamHash = undefined;
+
+        var blk_idx: usize = 0;
+        while (blk_idx < total_blocks) : (blk_idx += 1) {
             var block: [16]u8 = undefined;
-            for (0..16) |j| block[j] = k1_buf[bpos + j] ^ iv[j];
-            ctx.encrypt(e_buf[bpos..][0..16], &block);
-            iv = e_buf[bpos..][0..16].*;
+            if (u_off + 16 <= unit_len) {
+                @memcpy(&block, unit[u_off..][0..16]);
+                u_off += 16;
+                if (u_off == unit_len) u_off = 0;
+            } else {
+                const first = unit_len - u_off;
+                @memcpy(block[0..first], unit[u_off..unit_len]);
+                @memcpy(block[first..16], unit[0 .. 16 - first]);
+                u_off = 16 - first;
+            }
+            for (0..16) |j| block[j] ^= iv[j];
+            var ct: [16]u8 = undefined;
+            ctx.encrypt(&ct, &block);
+            iv = ct;
+
+            if (blk_idx == 0) {
+                // Sum first 16 bytes of E modulo 3 (big-endian int mod 3 == byte sum mod 3 since 256 == 1 mod 3).
+                var mod3: u32 = 0;
+                for (ct) |b| mod3 += b;
+                hasher = switch (mod3 % 3) {
+                    0 => .{ .sha256 = Sha256.init(.{}) },
+                    1 => .{ .sha384 = Sha384.init(.{}) },
+                    2 => .{ .sha512 = Sha512.init(.{}) },
+                    else => unreachable,
+                };
+            }
+            hasher.update(&ct);
         }
 
-        // Sum first 16 bytes of E modulo 3 (big-endian integer mod 3 == byte sum mod 3 since 256 == 1 mod 3)
-        var mod3: u32 = 0;
-        for (e_buf[0..16]) |b| mod3 += b;
-        switch (mod3 % 3) {
-            0 => {
-                Sha256.hash(e_buf[0..total_len], k[0..32], .{});
+        switch (hasher) {
+            .sha256 => |*h| {
+                h.final(k[0..32]);
                 key_len = 32;
             },
-            1 => {
-                Sha384.hash(e_buf[0..total_len], k[0..48], .{});
+            .sha384 => |*h| {
+                h.final(k[0..48]);
                 key_len = 48;
             },
-            2 => {
-                Sha512.hash(e_buf[0..total_len], k[0..64], .{});
+            .sha512 => |*h| {
+                h.final(k[0..64]);
                 key_len = 64;
             },
-            else => unreachable,
         }
 
-        const last_byte = e_buf[total_len - 1];
+        const last_byte = iv[15];
         if (round >= 63 and last_byte <= (round + 1 - 32)) break;
     }
     return k[0..32].*;

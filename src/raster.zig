@@ -57,6 +57,7 @@ const PageRenderCtx = struct {
     cached_font_name: types.FixedBuf(32) = .{},
     cached_font: font_mod.PdfFont = .{},
     has_cached_font: bool = false,
+    form_err: ?PdfError = null,
 
     fn sink(self: *PageRenderCtx) content.RenderSink {
         return .{
@@ -136,7 +137,7 @@ const PageRenderCtx = struct {
 
     fn onXObject(ptr: *anyopaque, st: *const content.GraphicsState, name: []const u8) void {
         const self: *PageRenderCtx = @ptrCast(@alignCast(ptr));
-        if (self.depth >= 8) return;
+        if (self.depth >= 8 or self.form_err != null) return;
         const res_d = self.resources_dict orelse return;
         const xobj_entry = (lexer.dictLookup(res_d, "XObject") catch null) orelse return;
         const xobj_tbl_val = self.doc.resolve(xobj_entry, self.scratch) catch return;
@@ -196,24 +197,64 @@ const PageRenderCtx = struct {
                 form_m = .{ .a = vals[0], .b = vals[1], .c = vals[2], .d = vals[3], .e = vals[4], .f = vals[5] };
             }
         }
-        var form_buf: [8192]u8 = undefined;
-        const content_bytes = self.doc.decodeStreamBytes(stm, ref.num, ref.gen, &form_buf, self.scratch) catch return;
-        var child_ctx = PageRenderCtx{
-            .doc = self.doc,
-            .page = self.page,
-            .canvas = self.canvas,
-            .scratch = self.scratch,
-            .resources_dict = self.resources_dict,
-            .depth = self.depth + 1,
-        };
+
+        const has_filter = (lexer.dictLookup(stm.dict_bytes, "Filter") catch null) != null;
+        var content_bytes: []const u8 = stm.raw_data;
+        var child_scratch = self.scratch;
+        if (self.doc.sec != null or has_filter) {
+            if (self.scratch.len < 256) {
+                if (self.form_err == null) self.form_err = PdfError.BufferTooSmall;
+                return;
+            }
+            const half = self.scratch.len / 2;
+            content_bytes = self.doc.decodeStreamBytes(
+                stm,
+                ref.num,
+                ref.gen,
+                self.scratch[0..half],
+                self.scratch[half..],
+            ) catch |err| {
+                if (self.form_err == null) self.form_err = err;
+                return;
+            };
+            child_scratch = self.scratch[content_bytes.len..];
+        }
+
+        const saved_scratch = self.scratch;
+        const saved_res = self.resources_dict;
+        const saved_depth = self.depth;
+        var changed_res = false;
+        defer {
+            self.scratch = saved_scratch;
+            self.resources_dict = saved_res;
+            self.depth = saved_depth;
+            if (changed_res) self.has_cached_font = false;
+        }
+
+        self.scratch = child_scratch;
+        self.depth = saved_depth + 1;
         if (lexer.dictLookup(stm.dict_bytes, "Resources") catch null) |rv| {
             if (self.doc.resolve(rv, self.scratch)) |resolved| {
-                if (resolved.asDict()) |d| child_ctx.resources_dict = d;
+                if (resolved.asDict()) |d| {
+                    self.resources_dict = d;
+                    self.has_cached_font = false;
+                    changed_res = true;
+                    const s_start = @intFromPtr(self.scratch.ptr);
+                    const s_end = s_start + self.scratch.len;
+                    const d_start = @intFromPtr(d.ptr);
+                    const d_end = d_start + d.len;
+                    if (d_start >= s_start and d_end <= s_end) {
+                        self.scratch = self.scratch[d_end - s_start ..];
+                    }
+                }
             } else |_| {}
         }
+
         var interp = content.Interpreter.init(form_m.multiply(st.ctm));
         interp.gstack[0].clip_rect = st.clip_rect;
-        interp.execute(content_bytes, child_ctx.sink()) catch {};
+        interp.execute(content_bytes, self.sink()) catch |err| {
+            if (self.form_err == null) self.form_err = err;
+        };
     }
 
     fn onInlineImage(ptr: *anyopaque, st: *const content.GraphicsState, dict: []const u8, data: []const u8) void {
@@ -283,6 +324,7 @@ pub fn renderPageBand(
         .y1 = @floatFromInt(@min(canvas.page_height, canvas.band_y +| canvas.band_height)),
     };
     try interp.execute(stream_bytes, ctx.sink());
+    if (ctx.form_err) |err| return err;
 }
 
 fn appendEdge(edges: *[max_edges]Edge, len: *usize, a: Point, b: Point) void {

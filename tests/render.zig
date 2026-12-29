@@ -393,3 +393,82 @@ test "single-column page is not misclassified as 2-column article" {
     try testing.expectApproxEqAbs(@as(f32, 60.0), pdf_crop.x0, 2.0);
     try testing.expectApproxEqAbs(@as(f32, 540.0), pdf_crop.x1, 2.0);
 }
+
+test "nested compressed Form XObjects carve scratch and propagate decode errors" {
+    var form1_zlib: [128]u8 = undefined;
+    const form1_comp = try pdf.flate.zlibCompressStored("0 g 4 4 8 8 re f /Fm2 Do", &form1_zlib);
+    var form2_zlib: [128]u8 = undefined;
+    const form2_comp = try pdf.flate.zlibCompressStored("0 g 40 40 12 12 re f", &form2_zlib);
+
+    var pdf_buf: [4096]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 64 64] >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Fm1 5 0 R >> >> >>");
+    try b.addStreamObject(4, "", "/Fm1 Do");
+    try b.addStreamObject(5, "/Type /XObject /Subtype /Form /BBox [0 0 64 64] /Resources << /XObject << /Fm2 6 0 R >> >> /Filter /FlateDecode", form1_comp);
+    try b.addStreamObject(6, "/Type /XObject /Subtype /Form /BBox [0 0 64 64] /Filter /FlateDecode", form2_comp);
+    _ = try b.finishClassicXref(1, "");
+
+    var entries: [32]pdf.XrefEntry = undefined;
+    var content_buf: [1024]u8 = undefined;
+    var scratch: [2048]u8 = undefined;
+    var px: [64 * 64]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+    var canvas = try pdf.BandCanvas.init(&px, 64, 0, 64, 64);
+    try pdf.renderPageBand(&doc, pg, &canvas, &content_buf, &scratch);
+
+    // Fm1 drew PDF [4..12, 4..12] -> device y=[52..60]; Fm2 drew PDF [40..52, 40..52] -> device y=[12..24].
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(8, 56));
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(46, 18));
+
+    // Tiny scratch must propagate BufferTooSmall instead of silently ignoring Form XObject failure.
+    try testing.expectError(pdf.PdfError.BufferTooSmall, pdf.renderPageBand(&doc, pg, &canvas, &content_buf, scratch[0..128]));
+
+    // Corrupt Flate Form XObject must propagate CorruptStream.
+    var bad_buf: [4096]u8 = undefined;
+    var bb = try builder.Builder.init(&bad_buf, "1.7");
+    try bb.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try bb.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 64 64] >>");
+    try bb.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Bad 5 0 R >> >> >>");
+    try bb.addStreamObject(4, "", "/Bad Do");
+    try bb.addStreamObject(5, "/Type /XObject /Subtype /Form /BBox [0 0 64 64] /Filter /FlateDecode", "not-valid-zlib");
+    _ = try bb.finishClassicXref(1, "");
+    const bad_doc = try pdf.Document.open(bb.bytes(), &entries, &scratch);
+    const bad_pg = try pdf.pages.getPage(&bad_doc, 0, &scratch);
+    try testing.expectError(pdf.PdfError.CorruptStream, pdf.renderPageBand(&bad_doc, bad_pg, &canvas, &content_buf, &scratch));
+}
+
+test "PdfFont.parse ToUnicode and extractMetadata XMP reuse caller scratch" {
+    const cmap_src = "1 beginbfchar <01> <005A> endbfchar\n";
+    var cmap_zlib: [128]u8 = undefined;
+    const cmap_comp = try pdf.flate.zlibCompressStored(cmap_src, &cmap_zlib);
+
+    const xmp_src = "<x:xmpmeta><dc:title><rdf:Alt><rdf:li>Scratch XMP Title</rdf:li></rdf:Alt></dc:title><dc:creator><rdf:Seq><rdf:li>Scratch Author</rdf:li></rdf:Seq></dc:creator></x:xmpmeta>";
+    var xmp_zlib: [256]u8 = undefined;
+    const xmp_comp = try pdf.flate.zlibCompressStored(xmp_src, &xmp_zlib);
+
+    var pdf_buf: [4096]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R >>");
+    try b.addObject(4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 5 0 R >>");
+    try b.addStreamObject(5, "/Filter /FlateDecode", cmap_comp);
+    try b.addStreamObject(6, "/Type /Metadata /Subtype /XML /Filter /FlateDecode", xmp_comp);
+    _ = try b.finishClassicXref(1, "");
+
+    var entries: [32]pdf.XrefEntry = undefined;
+    var scratch: [2048]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+
+    const fobj = try doc.resolveObjNoDecrypt(.{ .num = 4, .gen = 0 }, &scratch);
+    const pf = try pdf.PdfFont.parse(&doc, fobj.asDict().?, &scratch);
+    try testing.expect(pf.has_to_unicode);
+    try testing.expectEqual(@as(u21, 'Z'), pf.codeToUnicode(0x01));
+
+    const meta = try pdf.pages.extractMetadata(&doc, &scratch);
+    try testing.expectEqualStrings("Scratch XMP Title", meta.title.slice());
+    try testing.expectEqualStrings("Scratch Author", meta.author.slice());
+}
