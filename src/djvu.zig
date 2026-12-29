@@ -71,7 +71,8 @@ pub const DjVuDocument = struct {
                         doc.dirm_page_count = std.mem.readInt(u16, ch.data[1..3], .big);
                     }
                 } else if (std.mem.eql(u8, &ch.id, "FORM") and ch.data.len >= 4) {
-                    if (std.mem.eql(u8, ch.data[0..4], "DJVU") and doc.page_count < doc.pages.len) {
+                    if (std.mem.eql(u8, ch.data[0..4], "DJVU")) {
+                        if (doc.page_count >= doc.pages.len) return PdfError.LimitExceeded;
                         doc.pages[doc.page_count] = try parseDjvuPage(ch.data[4..], 16 + off, ch.data.len);
                         doc.page_count += 1;
                     }
@@ -184,6 +185,7 @@ const ZpEncoder = struct {
     }
 
     pub fn encodeBit(self: *ZpEncoder, bit: u1, ctx: *ZpCtx) PdfError!void {
+        if (self.range < 2) self.range = 2;
         const split: u32 = @intCast((@as(u64, self.range) * ctx.prob) >> 16);
         const mid = @max(@as(u32, 1), @min(self.range - 1, split));
         if (bit == 1) {
@@ -230,6 +232,7 @@ const ZpDecoder = struct {
     low: u64 = 0,
     range: u32 = 0xFFFF_FFFF,
     code: u32 = 0,
+    eof_reads: usize = 0,
 
     pub fn init(data: []const u8) ZpDecoder {
         var d = ZpDecoder{ .data = data };
@@ -240,10 +243,19 @@ const ZpDecoder = struct {
     }
 
     fn nextByte(self: *ZpDecoder) u8 {
-        if (self.pos >= self.data.len) return 0;
+        if (self.pos >= self.data.len) {
+            self.eof_reads +|= 1;
+            return 0;
+        }
         const b = self.data[self.pos];
         self.pos += 1;
         return b;
+    }
+
+    pub fn isTruncated(self: *const ZpDecoder) bool {
+        // 4 trailing flush bytes are normal at stream end; reading further past
+        // EOF means the bitstream was truncated mid-stream.
+        return self.eof_reads > 4;
     }
 
     pub fn decodeBit(self: *ZpDecoder, ctx: *ZpCtx) u1 {
@@ -378,6 +390,7 @@ pub fn decodeJb2ToBand(
     if (!std.mem.eql(u8, jb2_data[0..4], "JB2Z")) {
         return PdfError.UnsupportedFilter;
     }
+    if (jb2_data.len < 8) return PdfError.InvalidDjVu;
 
     var dec = ZpDecoder.init(jb2_data[4..]);
     var pix_ctx = ZpCtx{};
@@ -391,7 +404,9 @@ pub fn decodeJb2ToBand(
 
     var rec_guard: usize = 0;
     while (rec_guard < 512) : (rec_guard += 1) {
+        if (dec.isTruncated()) return PdfError.InvalidDjVu;
         const rec_type = dec.decodeUint(4);
+        if (dec.isTruncated()) return PdfError.InvalidDjVu;
         switch (rec_type) {
             0 => {
                 img_w = @max(1, dec.decodeUint(16));
@@ -432,7 +447,7 @@ pub fn decodeJb2ToBand(
                 blitJb2Mask(bit_pool[s.pool_off .. s.pool_off + total], s.w, s.h, bx, by, img_w, img_h, canvas);
             },
             11 => break,
-            else => break,
+            else => return PdfError.InvalidDjVu,
         }
     }
 }
@@ -459,14 +474,22 @@ fn blitJb2Mask(
     }.f;
     const pw: i32 = @max(1, clampI32(@ceil(sx_scale)));
     const ph: i32 = @max(1, clampI32(@ceil(sy_scale)));
+    const band_top: f32 = @floatFromInt(canvas.band_y);
+    const band_bot: f32 = @floatFromInt(@min(canvas.page_height, canvas.band_y +| canvas.band_height));
+    const canvas_w_f: f32 = @floatFromInt(canvas.width);
+    const mask_y0 = @as(f32, @floatFromInt(by)) * sy_scale;
+    const mask_y1 = @as(f32, @floatFromInt(@as(usize, by) + sh)) * sy_scale + @as(f32, @floatFromInt(ph));
+    const mask_x0 = @as(f32, @floatFromInt(bx)) * sx_scale;
+    const mask_x1 = @as(f32, @floatFromInt(@as(usize, bx) + sw)) * sx_scale + @as(f32, @floatFromInt(pw));
+    if (mask_y1 <= band_top or mask_y0 >= band_bot or mask_x1 <= 0 or mask_x0 >= canvas_w_f) return;
+
     for (0..sh) |y| {
+        const fpy = @as(f32, @floatFromInt(by + y)) * sy_scale;
+        if (!std.math.isFinite(fpy) or fpy >= band_bot or fpy + @as(f32, @floatFromInt(ph)) <= band_top) continue;
         for (0..sw) |x| {
             if (bits[y * sw + x] == 0) continue;
             const fpx = @as(f32, @floatFromInt(bx + x)) * sx_scale;
-            const fpy = @as(f32, @floatFromInt(by + y)) * sy_scale;
-            if (!std.math.isFinite(fpx) or !std.math.isFinite(fpy)) continue;
-            if (fpx >= @as(f32, @floatFromInt(canvas.width)) or fpy >= @as(f32, @floatFromInt(canvas.page_height))) continue;
-            if (fpx + @as(f32, @floatFromInt(pw)) <= 0 or fpy + @as(f32, @floatFromInt(ph)) <= 0) continue;
+            if (!std.math.isFinite(fpx) or fpx >= canvas_w_f or fpx + @as(f32, @floatFromInt(pw)) <= 0) continue;
             canvas.fillRect(clampI32(fpx), clampI32(fpy), pw, ph, 0);
         }
     }
@@ -511,24 +534,28 @@ pub fn parseIw44Header(data: []const u8) PdfError!Iw44Header {
 }
 
 /// 1D inverse lifting step for IW44 Deslauriers-Dubuc (4,2) wavelet transform.
+/// Uses `i64` intermediates and saturating `i32` updates so adversarial `i16`
+/// wavelet payloads can never trigger signed integer overflow across levels.
 fn iw44InverseLift1D(line: []i32, stride: usize) void {
     const n = line.len;
     if (n < 2 * stride) return;
     // Step 1: update even samples from odd neighbors: e[i] -= (o[i-1] + o[i] + 2) >> 2
     var i: usize = 0;
     while (i < n) : (i += 2 * stride) {
-        const left: i32 = if (i >= stride) line[i - stride] else if (i + stride < n) line[i + stride] else 0;
-        const right: i32 = if (i + stride < n) line[i + stride] else left;
-        line[i] -= (left + right + 2) >> 2;
+        const left: i64 = if (i >= stride) line[i - stride] else if (i + stride < n) line[i + stride] else 0;
+        const right: i64 = if (i + stride < n) line[i + stride] else left;
+        const delta = (left + right + 2) >> 2;
+        line[i] = @intCast(std.math.clamp(@as(i64, line[i]) - delta, std.math.minInt(i32), std.math.maxInt(i32)));
     }
     // Step 2: predict odd samples from even neighbors: o[i] += (9*(e0+e1) - (e_m1+e2) + 8) >> 4
     i = stride;
     while (i < n) : (i += 2 * stride) {
-        const e0 = line[i - stride];
-        const e1 = if (i + stride < n) line[i + stride] else e0;
-        const em1 = if (i >= 3 * stride) line[i - 3 * stride] else e0;
-        const e2 = if (i + 3 * stride < n) line[i + 3 * stride] else e1;
-        line[i] += (9 * (e0 + e1) - (em1 + e2) + 8) >> 4;
+        const e0: i64 = line[i - stride];
+        const e1: i64 = if (i + stride < n) line[i + stride] else e0;
+        const em1: i64 = if (i >= 3 * stride) line[i - 3 * stride] else e0;
+        const e2: i64 = if (i + 3 * stride < n) line[i + 3 * stride] else e1;
+        const delta = (9 * (e0 + e1) - (em1 + e2) + 8) >> 4;
+        line[i] = @intCast(std.math.clamp(@as(i64, line[i]) + delta, std.math.minInt(i32), std.math.maxInt(i32)));
     }
 }
 
@@ -538,24 +565,26 @@ fn iw44ForwardLift1D(line: []i32, stride: usize) void {
     if (n < 2 * stride) return;
     var i: usize = stride;
     while (i < n) : (i += 2 * stride) {
-        const e0 = line[i - stride];
-        const e1 = if (i + stride < n) line[i + stride] else e0;
-        const em1 = if (i >= 3 * stride) line[i - 3 * stride] else e0;
-        const e2 = if (i + 3 * stride < n) line[i + 3 * stride] else e1;
-        line[i] -= (9 * (e0 + e1) - (em1 + e2) + 8) >> 4;
+        const e0: i64 = line[i - stride];
+        const e1: i64 = if (i + stride < n) line[i + stride] else e0;
+        const em1: i64 = if (i >= 3 * stride) line[i - 3 * stride] else e0;
+        const e2: i64 = if (i + 3 * stride < n) line[i + 3 * stride] else e1;
+        const delta = (9 * (e0 + e1) - (em1 + e2) + 8) >> 4;
+        line[i] = @intCast(std.math.clamp(@as(i64, line[i]) - delta, std.math.minInt(i32), std.math.maxInt(i32)));
     }
     i = 0;
     while (i < n) : (i += 2 * stride) {
-        const left: i32 = if (i >= stride) line[i - stride] else if (i + stride < n) line[i + stride] else 0;
-        const right: i32 = if (i + stride < n) line[i + stride] else left;
-        line[i] += (left + right + 2) >> 2;
+        const left: i64 = if (i >= stride) line[i - stride] else if (i + stride < n) line[i + stride] else 0;
+        const right: i64 = if (i + stride < n) line[i + stride] else left;
+        const delta = (left + right + 2) >> 2;
+        line[i] = @intCast(std.math.clamp(@as(i64, line[i]) + delta, std.math.minInt(i32), std.math.maxInt(i32)));
     }
 }
 
 pub fn decodeIw44ToBand(bg_data: []const u8, canvas: *BandCanvas, scratch: []u8) PdfError!void {
     const hdr = try parseIw44Header(bg_data);
     const payload = bg_data[9..];
-    if (payload.len < 4 or !std.mem.eql(u8, payload[0..4], "IW4Z")) return;
+    if (payload.len < 4 or !std.mem.eql(u8, payload[0..4], "IW4Z")) return PdfError.UnsupportedFilter;
 
     // Decode bounded coefficient grid (up to 64x64 low-res wavelet plane) and inverse-lift.
     const gw: usize = @min(hdr.width, 64);
@@ -588,14 +617,20 @@ pub fn decodeIw44ToBand(bg_data: []const u8, canvas: *BandCanvas, scratch: []u8)
     }
 
     // Scale decoded grayscale wavelet plane onto BandCanvas.
+    if (canvas.width == 0 or canvas.band_height == 0 or canvas.band_y >= canvas.page_height) return;
+    if (canvas.band_y > @as(u32, std.math.maxInt(i32))) return;
     const band_top = canvas.band_y;
-    const band_bot = @min(canvas.page_height, canvas.band_y +| canvas.band_height);
+    const band_bot = @min(@min(canvas.page_height, canvas.band_y +| canvas.band_height), @as(u32, std.math.maxInt(i32)) + 1);
+    const max_w = @min(canvas.width, @as(u32, std.math.maxInt(i32)));
+    const page_h_64: u64 = @max(@as(u64, 1), canvas.page_height);
+    const width_64: u64 = @max(@as(u64, 1), canvas.width);
     var py: u32 = band_top;
     while (py < band_bot) : (py += 1) {
-        const sy = (@as(usize, py) * gh) / @max(1, canvas.page_height);
-        for (0..canvas.width) |px| {
-            const sx = (px * gw) / @max(1, canvas.width);
-            const val = coeffs[sy * gw + sx] + 128;
+        const sy: usize = @intCast((@as(u64, py) * gh) / page_h_64);
+        var px: u32 = 0;
+        while (px < max_w) : (px += 1) {
+            const sx: usize = @intCast((@as(u64, px) * gw) / width_64);
+            const val = coeffs[sy * gw + sx] +| 128;
             const clamped: u8 = @intCast(std.math.clamp(val, 0, 255));
             canvas.setPixel(@intCast(px), @intCast(py), clamped);
         }

@@ -11,6 +11,7 @@ const std = @import("std");
 const types = @import("types.zig");
 const lexer = @import("lexer.zig");
 const xref = @import("xref.zig");
+const pages = @import("pages.zig");
 
 const PdfError = types.PdfError;
 
@@ -98,7 +99,9 @@ pub const SfntMetrics = struct {
     pub fn advanceWidth1000(self: *const SfntMetrics, glyph_id: u16) u16 {
         if (self.hmtx_off == 0 or self.num_hmetrics == 0) return 500;
         const idx: usize = if (glyph_id < self.num_hmetrics) glyph_id else self.num_hmetrics - 1;
-        const off = std.math.add(usize, @as(usize, self.hmtx_off), idx * 4) catch return 500;
+        const rel = idx * 4;
+        if (rel > self.hmtx_len or self.hmtx_len - rel < 2) return 500;
+        const off = std.math.add(usize, @as(usize, self.hmtx_off), rel) catch return 500;
         if (off > self.data.len or self.data.len - off < 2) return 500;
         const raw = std.mem.readInt(u16, self.data[off..][0..2], .big);
         const scaled = (@as(u32, raw) * 1000) / @max(@as(u32, 1), self.units_per_em);
@@ -109,29 +112,31 @@ pub const SfntMetrics = struct {
     pub fn glyphForCodepoint(self: *const SfntMetrics, cp: u21) u16 {
         if (self.cmap_off == 0 or self.cmap_len < 4) return 0;
         const base: usize = self.cmap_off;
-        if (base > self.data.len or self.data.len - base < 4) return 0;
-        const num_sub = std.mem.readInt(u16, self.data[base + 2 ..][0..2], .big);
-        if (@as(usize, num_sub) * 8 > self.data.len - (base + 4)) return 0;
+        const cmap_end = @min(self.data.len, std.math.add(usize, base, self.cmap_len) catch self.data.len);
+        if (base >= cmap_end or cmap_end - base < 4) return 0;
+        const cmap_slice = self.data[0..cmap_end];
+        const num_sub = std.mem.readInt(u16, cmap_slice[base + 2 ..][0..2], .big);
+        if (@as(usize, num_sub) * 8 > cmap_end - (base + 4)) return 0;
 
         var fmt4_off: ?usize = null;
         var fmt12_off: ?usize = null;
         for (0..num_sub) |i| {
-            const rec = self.data[base + 4 + i * 8 ..][0..8];
+            const rec = cmap_slice[base + 4 + i * 8 ..][0..8];
             const pid = std.mem.readInt(u16, rec[0..2], .big);
             const sub_rel = std.mem.readInt(u32, rec[4..8], .big);
             const sub = std.math.add(usize, base, sub_rel) catch continue;
-            if (sub > self.data.len or self.data.len - sub < 2) continue;
-            const fmt = std.mem.readInt(u16, self.data[sub..][0..2], .big);
+            if (sub >= cmap_end or cmap_end - sub < 2) continue;
+            const fmt = std.mem.readInt(u16, cmap_slice[sub..][0..2], .big);
             if (pid == 0 or pid == 3) {
                 if (fmt == 12) fmt12_off = sub;
                 if (fmt == 4 and fmt4_off == null) fmt4_off = sub;
             }
         }
         if (fmt12_off) |sub| {
-            if (lookupCmap12(self.data, sub, cp)) |gid| return gid;
+            if (lookupCmap12(cmap_slice, sub, cp)) |gid| return gid;
         }
         if (fmt4_off) |sub| {
-            if (cp <= 0xFFFF) return lookupCmap4(self.data, sub, @intCast(cp));
+            if (cp <= 0xFFFF) return lookupCmap4(cmap_slice, sub, @intCast(cp));
         }
         return 0;
     }
@@ -140,6 +145,7 @@ pub const SfntMetrics = struct {
 fn lookupCmap4(data: []const u8, sub: usize, cp: u16) u16 {
     if (sub > data.len or data.len - sub < 14) return 0;
     const seg_count_x2 = std.mem.readInt(u16, data[sub + 6 ..][0..2], .big);
+    if (seg_count_x2 == 0 or (seg_count_x2 & 1) != 0) return 0;
     const seg_count: usize = seg_count_x2 / 2;
     const seg_bytes = seg_count * 2;
     const end_off = sub + 14;
@@ -253,8 +259,16 @@ pub const BfRange = struct {
     dst_start: u21,
 };
 
+pub const CodeSpaceRange = struct {
+    lo: u32,
+    hi: u32,
+    byte_len: u8,
+};
+
 /// Zero-heap ToUnicode CMap table supporting `beginbfchar` and `beginbfrange`.
 pub const ToUnicodeCMap = struct {
+    codespaces: [16]CodeSpaceRange = undefined,
+    codespace_len: usize = 0,
     chars: [256]BfChar = undefined,
     char_len: usize = 0,
     ranges: [64]BfRange = undefined,
@@ -279,6 +293,20 @@ pub const ToUnicodeCMap = struct {
         return cmap;
     }
 
+    pub fn matchCodeLen(self: *const ToUnicodeCMap, raw: []const u8) usize {
+        if (raw.len == 0) return 0;
+        for (self.codespaces[0..self.codespace_len]) |cs| {
+            if (cs.byte_len == 1) {
+                const v: u32 = raw[0];
+                if (v >= cs.lo and v <= cs.hi) return 1;
+            } else if (cs.byte_len == 2 and raw.len >= 2) {
+                const v: u32 = (@as(u32, raw[0]) << 8) | raw[1];
+                if (v >= cs.lo and v <= cs.hi) return 2;
+            }
+        }
+        return if (self.code_bytes == 2 and raw.len >= 2) 2 else 1;
+    }
+
     pub fn lookup(self: *const ToUnicodeCMap, code: u32) ?u21 {
         for (self.chars[0..self.char_len]) |c| {
             if (c.src == code) return c.dst;
@@ -286,8 +314,8 @@ pub const ToUnicodeCMap = struct {
         for (self.ranges[0..self.range_len]) |r| {
             if (code >= r.lo and code <= r.hi) {
                 const delta = code - r.lo;
-                const cp = @as(u32, r.dst_start) + delta;
-                if (cp <= 0x10FFFF) return @intCast(cp);
+                const cp = std.math.add(u32, r.dst_start, delta) catch continue;
+                if (cp <= 0x10FFFF and !(cp >= 0xD800 and cp <= 0xDFFF)) return @intCast(cp);
             }
         }
         return null;
@@ -309,7 +337,9 @@ fn hexTokenToCodepoint(tok: lexer.Token) ?u21 {
     var buf: [4]u8 = @splat(0);
     const dec = lexer.decodeHexString(tok.hex_string, &buf) catch return null;
     if (dec.len == 2) {
-        return std.mem.readInt(u16, dec[0..2], .big);
+        const cp = std.mem.readInt(u16, dec[0..2], .big);
+        if (cp >= 0xD800 and cp <= 0xDFFF) return null;
+        return cp;
     }
     if (dec.len == 1) return dec[0];
     if (dec.len == 4) {
@@ -318,6 +348,7 @@ fn hexTokenToCodepoint(tok: lexer.Token) ?u21 {
         if (hi >= 0xD800 and hi <= 0xDBFF and lo >= 0xDC00 and lo <= 0xDFFF) {
             return 0x10000 + (@as(u21, hi - 0xD800) << 10) + (lo - 0xDC00);
         }
+        if (hi >= 0xD800 and hi <= 0xDFFF) return null;
         return hi;
     }
     return null;
@@ -329,8 +360,13 @@ fn parseCodeSpace(lex: *lexer.Lexer, cmap: *ToUnicodeCMap) void {
         if (t1 == .eof or (t1 == .keyword and std.mem.eql(u8, t1.keyword, "endcodespacerange"))) return;
         const t2 = lex.nextToken() catch return;
         if (hexTokenToUint(t1)) |a| {
-            _ = hexTokenToUint(t2);
-            if (a.byte_len > cmap.code_bytes) cmap.code_bytes = a.byte_len;
+            if (hexTokenToUint(t2)) |b| {
+                if (a.byte_len > cmap.code_bytes) cmap.code_bytes = a.byte_len;
+                if (a.byte_len == b.byte_len and a.val <= b.val and cmap.codespace_len < cmap.codespaces.len) {
+                    cmap.codespaces[cmap.codespace_len] = .{ .lo = a.val, .hi = b.val, .byte_len = a.byte_len };
+                    cmap.codespace_len += 1;
+                }
+            }
         }
     }
 }
@@ -373,7 +409,7 @@ fn parseBfRange(lex: *lexer.Lexer, cmap: *ToUnicodeCMap) void {
                 code = std.math.add(u32, code, 1) catch break;
             }
         } else if (hexTokenToCodepoint(t3)) |dst_start| {
-            if (cmap.range_len < cmap.ranges.len) {
+            if (lo.val <= hi.val and cmap.range_len < cmap.ranges.len) {
                 cmap.ranges[cmap.range_len] = .{ .lo = lo.val, .hi = hi.val, .dst_start = dst_start };
                 cmap.range_len += 1;
             }
@@ -395,6 +431,7 @@ pub const PdfFont = struct {
     first_char: u16 = 0,
     last_char: u16 = 255,
     widths: [256]u16 = @splat(0),
+    width_present: [256]bool = @splat(false),
     has_widths: bool = false,
     default_width: u16 = 600,
     cid_widths: [64]CidWidthRange = undefined,
@@ -406,6 +443,7 @@ pub const PdfFont = struct {
 
     pub fn parse(doc: *const xref.Document, font_dict: []const u8, scratch: []u8) PdfError!PdfFont {
         var f = PdfFont{};
+        const work = types.scratchAfter(scratch, font_dict);
         if (try lexer.dictLookup(font_dict, "Subtype")) |sv| {
             if (sv.asName()) |n| {
                 if (lexer.nameEql(n, "Type1")) f.kind = .type1 else if (lexer.nameEql(n, "TrueType")) f.kind = .truetype else if (lexer.nameEql(n, "Type0")) f.kind = .type0_cid else if (lexer.nameEql(n, "Type3")) f.kind = .type3 else if (lexer.nameEql(n, "CIDFontType0")) f.kind = .cid_type0 else if (lexer.nameEql(n, "CIDFontType2")) f.kind = .cid_type2;
@@ -427,35 +465,40 @@ pub const PdfFont = struct {
             if (lv.asU32()) |u| f.last_char = @intCast(@min(u, 255));
         }
         if (try lexer.dictLookup(font_dict, "Widths")) |wv| {
-            const res = try doc.resolve(wv, scratch);
+            const res = try doc.resolve(wv, work);
             if (res.asArray()) |arr| {
                 var it = lexer.ArrayIter.init(arr);
                 var c: usize = f.first_char;
                 while (try it.next()) |item| : (c += 1) {
                     if (c >= 256) break;
-                    if (item.asU32()) |w| f.widths[c] = @intCast(@min(w, 4000));
+                    if (item.asU32()) |w| {
+                        f.widths[c] = @intCast(@min(w, 4000));
+                        f.width_present[c] = true;
+                    }
                 }
                 f.has_widths = true;
             }
         }
         if (try lexer.dictLookup(font_dict, "Encoding")) |ev| {
-            try parseEncoding(doc, ev, &f, scratch);
+            try parseEncoding(doc, ev, &f, work);
         }
         // CIDFont descendant metrics (/DescendantFonts -> /DW, /W)
         if (f.kind == .type0_cid) {
             f.default_width = 1000;
             if (try lexer.dictLookup(font_dict, "DescendantFonts")) |dfv| {
-                const df_res = try doc.resolve(dfv, scratch);
+                const df_res = try doc.resolve(dfv, work);
                 if (df_res.asArray()) |arr| {
+                    const df_work = types.scratchAfter(work, arr);
                     var it = lexer.ArrayIter.init(arr);
                     if (try it.next()) |first_df| {
-                        const cid_obj = try doc.resolve(first_df, scratch);
+                        const cid_obj = try doc.resolve(first_df, df_work);
                         if (cid_obj.asDict()) |cid_d| {
+                            const cid_work = types.scratchAfter(df_work, cid_d);
                             if (try lexer.dictLookup(cid_d, "DW")) |dwv| {
                                 if (dwv.asU32()) |dw| f.default_width = @intCast(@min(dw, 4000));
                             }
                             if (try lexer.dictLookup(cid_d, "W")) |wv| {
-                                const wres = try doc.resolve(wv, scratch);
+                                const wres = try doc.resolve(wv, cid_work);
                                 if (wres.asArray()) |warr| parseCidWidths(warr, &f);
                             }
                         }
@@ -467,7 +510,7 @@ pub const PdfFont = struct {
         // if `font_dict` itself was resolved from a compressed ObjStm inside `scratch`.
         if (try lexer.dictLookup(font_dict, "ToUnicode")) |tuv| {
             if (tuv.asRef()) |ref| {
-                const obj = doc.resolveObjNoDecrypt(ref, scratch) catch .null_val;
+                const obj = doc.resolveObjNoDecrypt(ref, work) catch .null_val;
                 if (obj == .stream) {
                     const has_filter = (lexer.dictLookup(obj.stream.dict_bytes, "Filter") catch null) != null;
                     const cm_opt: ?[]const u8 = if (doc.sec == null and !has_filter)
@@ -499,7 +542,7 @@ pub const PdfFont = struct {
             }
             return @floatFromInt(self.default_width);
         }
-        if (self.has_widths and code < 256 and self.widths[code] != 0) {
+        if (self.has_widths and code < 256 and self.width_present[code]) {
             return @floatFromInt(self.widths[code]);
         }
         if (self.is_monospace) return 600.0;
@@ -507,26 +550,40 @@ pub const PdfFont = struct {
         return @floatFromInt(self.default_width);
     }
 
-    pub fn decodeText(self: *const PdfFont, raw: []const u8, out_utf8: []u8) PdfError![]u8 {
-        const is_two_byte = self.kind == .type0_cid or
+    pub const DecodedGlyph = struct {
+        code: u32,
+        cp: u21,
+    };
+
+    /// Consumes the next character code from `raw[pos.*..]`, supporting mixed
+    /// 1-byte / 2-byte codespace ranges, CID/UTF-16 fonts, and simple 1-byte fonts.
+    pub fn nextGlyph(self: *const PdfFont, raw: []const u8, pos: *usize) ?DecodedGlyph {
+        if (pos.* >= raw.len) return null;
+        const rem = raw[pos.*..];
+        const step: usize = if (self.has_to_unicode and self.to_unicode.codespace_len > 0)
+            self.to_unicode.matchCodeLen(rem)
+        else if ((self.kind == .type0_cid or
             self.encoding == .identity_h or self.encoding == .identity_v or
             self.encoding == .cjk_utf16_h or self.encoding == .cjk_utf16_v or
-            (self.has_to_unicode and self.to_unicode.code_bytes == 2);
+            (self.has_to_unicode and self.to_unicode.code_bytes == 2)) and rem.len >= 2)
+            2
+        else
+            1;
+        const code: u32 = if (step == 2)
+            (@as(u32, rem[0]) << 8) | rem[1]
+        else
+            rem[0];
+        pos.* += step;
+        return .{ .code = code, .cp = self.codeToUnicode(code) };
+    }
 
+    pub fn decodeText(self: *const PdfFont, raw: []const u8, out_utf8: []u8) PdfError![]u8 {
         var i: usize = 0;
         var w: usize = 0;
-        while (i < raw.len) {
-            var code: u32 = raw[i];
-            if (is_two_byte and i + 1 < raw.len) {
-                code = (@as(u32, raw[i]) << 8) | raw[i + 1];
-                i += 2;
-            } else {
-                i += 1;
-            }
-            const cp = self.codeToUnicode(code);
-            if (cp == 0) continue;
+        while (self.nextGlyph(raw, &i)) |g| {
+            if (g.cp == 0) continue;
             var enc: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(cp, &enc) catch continue;
+            const n = std.unicode.utf8Encode(g.cp, &enc) catch continue;
             if (n > out_utf8.len - w) break;
             @memcpy(out_utf8[w .. w + n], enc[0..n]);
             w += n;
@@ -549,6 +606,7 @@ pub const PdfFont = struct {
             return switch (self.encoding) {
                 .win_ansi => winAnsiToUnicode(@intCast(code)),
                 .mac_roman => macRomanToUnicode(@intCast(code)),
+                .pdf_doc => pages.pdfDocToUnicode(@intCast(code)),
                 else => @intCast(code),
             };
         }
@@ -561,11 +619,12 @@ fn parseEncoding(doc: *const xref.Document, ev: lexer.Value, f: *PdfFont, scratc
     if (res.asName()) |n| {
         applyEncodingName(n, f);
     } else if (res.asDict()) |d| {
+        const d_work = types.scratchAfter(scratch, d);
         if (try lexer.dictLookup(d, "BaseEncoding")) |bv| {
             if (bv.asName()) |bn| applyEncodingName(bn, f);
         }
         if (try lexer.dictLookup(d, "Differences")) |dv| {
-            const dres = try doc.resolve(dv, scratch);
+            const dres = try doc.resolve(dv, d_work);
             if (dres.asArray()) |arr| {
                 var it = lexer.ArrayIter.init(arr);
                 var code: usize = 0;
@@ -574,7 +633,7 @@ fn parseEncoding(doc: *const xref.Document, ev: lexer.Value, f: *PdfFont, scratc
                         code = c;
                     } else if (elem.asName()) |gname| {
                         if (code < 256) f.differences[code] = glyphNameToUnicode(gname);
-                        code += 1;
+                        code +|= 1;
                     }
                 }
             }
@@ -702,7 +761,9 @@ pub fn macRomanToUnicode(b: u8) u21 {
 fn glyphNameToUnicode(name: []const u8) u21 {
     if (name.len == 1) return name[0];
     if (std.mem.startsWith(u8, name, "uni") and name.len == 7) {
-        if (std.fmt.parseInt(u21, name[3..7], 16)) |cp| return cp else |_| {}
+        if (std.fmt.parseInt(u21, name[3..7], 16)) |cp| {
+            if (!(cp >= 0xD800 and cp <= 0xDFFF)) return cp;
+        } else |_| {}
     }
     if (std.mem.eql(u8, name, "space")) return ' ';
     if (std.mem.eql(u8, name, "period")) return '.';

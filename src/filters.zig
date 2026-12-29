@@ -61,7 +61,7 @@ pub fn decodeAscii85(src: []const u8, out: []u8) PdfError![]u8 {
         }
         if (c == 'z') {
             if (count != 0) return PdfError.CorruptStream;
-            if (w + 4 > out.len) return PdfError.BufferTooSmall;
+            if (4 > out.len - w) return PdfError.BufferTooSmall;
             @memset(out[w .. w + 4], 0);
             w += 4;
             continue;
@@ -71,7 +71,7 @@ pub fn decodeAscii85(src: []const u8, out: []u8) PdfError![]u8 {
         count += 1;
         if (count == 5) {
             if (tuple > 0xFFFF_FFFF) return PdfError.CorruptStream;
-            if (w + 4 > out.len) return PdfError.BufferTooSmall;
+            if (4 > out.len - w) return PdfError.BufferTooSmall;
             std.mem.writeInt(u32, out[w..][0..4], @intCast(tuple), .big);
             w += 4;
             tuple = 0;
@@ -87,7 +87,7 @@ pub fn decodeAscii85(src: []const u8, out: []u8) PdfError![]u8 {
         if (tuple > 0xFFFF_FFFF) return PdfError.CorruptStream;
         const val: u32 = @intCast(tuple);
         const emit: usize = count - 1;
-        if (w + emit > out.len) return PdfError.BufferTooSmall;
+        if (emit > out.len - w) return PdfError.BufferTooSmall;
         var bytes: [4]u8 = undefined;
         std.mem.writeInt(u32, &bytes, val, .big);
         @memcpy(out[w .. w + emit], bytes[0..emit]);
@@ -277,13 +277,43 @@ pub fn applyPredictor(src: []const u8, p: PredictorParams, out: []u8) PdfError![
 
     if (p.predictor == 2) {
         if (src.len > out.len) return PdfError.BufferTooSmall;
-        if (p.bits_per_component != 8) return PdfError.UnsupportedFilter;
         var pos: usize = 0;
         while (pos < src.len) {
             const take = @min(row_bytes, src.len - pos);
-            for (0..take) |x| {
-                const left: u8 = if (x >= bpp) out[pos + x - bpp] else 0;
-                out[pos + x] = src[pos + x] +% left;
+            if (p.bits_per_component == 8) {
+                for (0..take) |x| {
+                    const left: u8 = if (x >= bpp) out[pos + x - bpp] else 0;
+                    out[pos + x] = src[pos + x] +% left;
+                }
+            } else if (p.bits_per_component == 16) {
+                var x: usize = 0;
+                while (x + 1 < take) : (x += 2) {
+                    const cur = std.mem.readInt(u16, src[pos + x ..][0..2], .big);
+                    const left: u16 = if (x >= bpp) std.mem.readInt(u16, out[pos + x - bpp ..][0..2], .big) else 0;
+                    std.mem.writeInt(u16, out[pos + x ..][0..2], cur +% left, .big);
+                }
+                if (x < take) out[pos + x] = src[pos + x];
+            } else {
+                // 1, 2, or 4 bits per component: accumulate component-wise modulo (1 << bpc).
+                const bpc_u4: u4 = @intCast(p.bits_per_component);
+                const mask: u8 = @intCast((@as(u16, 1) << bpc_u4) - 1);
+                @memset(out[pos .. pos + take], 0);
+                var prev_comp: [16]u8 = @splat(0);
+                const total_samples: usize = @min(take * (8 / @as(usize, p.bits_per_component)), @as(usize, p.columns) * p.colors);
+                for (0..total_samples) |s_idx| {
+                    const bit_off = s_idx * p.bits_per_component;
+                    const byte_i = bit_off / 8;
+                    if (byte_i >= take) break;
+                    const shift: u3 = @intCast(8 - p.bits_per_component - (bit_off % 8));
+                    const raw_s: u8 = (src[pos + byte_i] >> shift) & mask;
+                    const c_idx = s_idx % p.colors;
+                    const acc: u8 = if (c_idx < prev_comp.len) blk: {
+                        const v = (raw_s +% prev_comp[c_idx]) & mask;
+                        prev_comp[c_idx] = v;
+                        break :blk v;
+                    } else raw_s;
+                    out[pos + byte_i] |= acc << shift;
+                }
             }
             pos += take;
         }
@@ -295,9 +325,10 @@ pub fn applyPredictor(src: []const u8, p: PredictorParams, out: []u8) PdfError![
         var w: usize = 0;
         while (r < src.len) {
             const filter_type = src[r];
+            if (filter_type > 4) return PdfError.CorruptStream;
             r += 1;
             const take = @min(row_bytes, src.len - r);
-            if (w + take > out.len) return PdfError.BufferTooSmall;
+            if (take > out.len - w) return PdfError.BufferTooSmall;
             const has_prev = w >= row_bytes;
             for (0..take) |x| {
                 const raw_b = src[r + x];
@@ -398,15 +429,11 @@ pub fn decodeSingleFilter(
     if (lexer.nameEql(name, "LZWDecode") or lexer.nameEql(name, "LZW")) {
         const pred = try parsePredictorParams(parms_dict);
         if (pred.predictor <= 1) {
-            if (scratch.len >= lzw_scratch_min) {
-                return decodeLzwWithScratch(src, pred.early_change, out, scratch);
-            }
-            return @call(.never_inline, decodeLzw, .{ src, pred.early_change, out });
+            return decodeLzwWithScratch(src, pred.early_change, out, scratch);
         }
-        const raw = if (scratch.len > lzw_scratch_min + 64) blk: {
-            const split = scratch.len - lzw_scratch_min;
-            break :blk try decodeLzwWithScratch(src, pred.early_change, scratch[0..split], scratch[split..]);
-        } else try @call(.never_inline, decodeLzw, .{ src, pred.early_change, scratch });
+        if (scratch.len <= lzw_scratch_min) return PdfError.BufferTooSmall;
+        const split = scratch.len - lzw_scratch_min;
+        const raw = try decodeLzwWithScratch(src, pred.early_change, scratch[0..split], scratch[split..]);
         return applyPredictor(raw, pred, out);
     }
     if (lexer.nameEql(name, "DCTDecode") or lexer.nameEql(name, "DCT")) {
@@ -465,6 +492,17 @@ pub fn decodeStreamChain(
         else => return PdfError.InvalidSyntax,
     }
 
+    return decodeFilterList(raw, names[0..count], parms[0..count], out, scratch);
+}
+
+pub fn decodeFilterList(
+    raw: []const u8,
+    names: []const []const u8,
+    parms: []const ?[]const u8,
+    out: []u8,
+    scratch: []u8,
+) PdfError![]u8 {
+    const count = names.len;
     if (count == 0) {
         if (raw.len > out.len) return PdfError.BufferTooSmall;
         @memcpy(out[0..raw.len], raw);

@@ -80,40 +80,49 @@ fn normalizeRotate(deg: i64) i32 {
 const WalkCtx = struct {
     doc: *const xref.Document,
     scratch: []u8,
-    visited: [256]lexer.ObjRef = undefined,
-    visited_len: usize = 0,
+    ancestors: [32]lexer.ObjRef = undefined,
+    ancestor_len: usize = 0,
+    nodes_visited: u32 = 0,
     count: u32 = 0,
     target_index: ?u32 = null,
     found_page: ?PageInfo = null,
     out_pages: ?[]PageInfo = null,
 
-    fn markVisited(self: *WalkCtx, ref: lexer.ObjRef) PdfError!void {
-        for (self.visited[0..self.visited_len]) |v| {
+    fn pushAncestor(self: *WalkCtx, ref: lexer.ObjRef) PdfError!void {
+        for (self.ancestors[0..self.ancestor_len]) |v| {
             if (v.eql(ref)) return PdfError.CycleDetected;
         }
-        if (self.visited_len >= self.visited.len) return PdfError.LimitExceeded;
-        self.visited[self.visited_len] = ref;
-        self.visited_len += 1;
+        if (self.ancestor_len >= self.ancestors.len) return PdfError.DepthExceeded;
+        if (self.nodes_visited >= 65_536) return PdfError.LimitExceeded;
+        self.nodes_visited += 1;
+        self.ancestors[self.ancestor_len] = ref;
+        self.ancestor_len += 1;
     }
 
     fn walk(self: *WalkCtx, ref: lexer.ObjRef, inh: Inherited, depth: u8) PdfError!void {
         if (depth >= 32) return PdfError.DepthExceeded;
-        try self.markVisited(ref);
+        try self.pushAncestor(ref);
+        defer self.ancestor_len -= 1;
+
+        const saved_scratch = self.scratch;
+        defer self.scratch = saved_scratch;
 
         const node_val = try self.doc.resolveObjNoDecrypt(ref, self.scratch);
         const dict = node_val.asDict() orelse return PdfError.InvalidPageTree;
+        const dict_work = types.scratchAfter(self.scratch, dict);
 
         var cur = inh;
         if (try lexer.dictLookup(dict, "MediaBox")) |mv| {
-            const resolved = try self.doc.resolve(mv, self.scratch);
+            const resolved = try self.doc.resolve(mv, dict_work);
             if (resolved.asArray()) |a| cur.media_box = try parseRectArray(a);
         }
         if (try lexer.dictLookup(dict, "CropBox")) |cv| {
-            const resolved = try self.doc.resolve(cv, self.scratch);
+            const resolved = try self.doc.resolve(cv, dict_work);
             if (resolved.asArray()) |a| cur.crop_box = try parseRectArray(a);
         }
         if (try lexer.dictLookup(dict, "Rotate")) |rv| {
-            if (rv.asInt()) |deg| cur.rotate = normalizeRotate(deg);
+            const resolved = try self.doc.resolve(rv, dict_work);
+            if (resolved.asInt()) |deg| cur.rotate = normalizeRotate(deg);
         }
         if (try lexer.dictLookup(dict, "Resources")) |resv| {
             cur.resources = resv;
@@ -124,8 +133,9 @@ const WalkCtx = struct {
 
         if (lexer.nameEql(type_name, "Pages")) {
             const kids_val = (try lexer.dictLookup(dict, "Kids")) orelse return PdfError.InvalidPageTree;
-            const kids_resolved = try self.doc.resolve(kids_val, self.scratch);
+            const kids_resolved = try self.doc.resolve(kids_val, dict_work);
             const kids_arr = kids_resolved.asArray() orelse return PdfError.InvalidPageTree;
+            self.scratch = types.scratchAfter(dict_work, kids_arr);
             var it = lexer.ArrayIter.init(kids_arr);
             while (try it.next()) |kid| {
                 const kid_ref = kid.asRef() orelse return PdfError.InvalidPageTree;
@@ -133,7 +143,8 @@ const WalkCtx = struct {
                 if (self.target_index != null and self.found_page != null) return;
             }
         } else if (lexer.nameEql(type_name, "Page")) {
-            const mb = cur.media_box orelse default_media_box;
+            const raw_mb = cur.media_box orelse default_media_box;
+            const mb = if (raw_mb.isEmpty()) default_media_box else raw_mb;
             const cb = if (cur.crop_box) |c| mb.intersect(c) else mb;
             const info = PageInfo{
                 .ref = ref,
@@ -195,17 +206,18 @@ pub fn loadPageContents(
     scratch: []u8,
 ) PdfError![]u8 {
     const cval = page.contents_val orelse return out[0..0];
+    const work = types.scratchAfter(scratch, cval.backingSlice());
     switch (cval) {
         .ref => |r| {
-            const obj = try doc.resolveObjNoDecrypt(r, scratch);
+            const obj = try doc.resolveObjNoDecrypt(r, work);
             switch (obj) {
-                .stream => |s| return doc.decodeStreamBytes(s, r.num, r.gen, out, scratch),
-                .array => |arr| return loadContentArray(doc, arr, out, scratch),
+                .stream => |s| return doc.decodeStreamBytes(s, r.num, r.gen, out, work),
+                .array => |arr| return loadContentArray(doc, arr, out, types.scratchAfter(work, arr)),
                 else => return PdfError.InvalidContentStream,
             }
         },
-        .array => |arr| return loadContentArray(doc, arr, out, scratch),
-        .stream => |s| return doc.decodeStreamBytes(s, page.ref.num, page.ref.gen, out, scratch),
+        .array => |arr| return loadContentArray(doc, arr, out, work),
+        .stream => |s| return doc.decodeStreamBytes(s, page.ref.num, page.ref.gen, out, work),
         else => return PdfError.InvalidContentStream,
     }
 }
@@ -246,8 +258,9 @@ pub fn extractOutlines(
     const root_ref = doc.root_ref orelse return out_items[0..0];
     const catalog = try doc.resolveObjNoDecrypt(root_ref, scratch);
     const cat_dict = catalog.asDict() orelse return out_items[0..0];
+    const cat_work = types.scratchAfter(scratch, cat_dict);
     const out_val = (try lexer.dictLookup(cat_dict, "Outlines")) orelse return out_items[0..0];
-    const out_obj = try doc.resolve(out_val, scratch);
+    const out_obj = try doc.resolve(out_val, cat_work);
     const out_dict = out_obj.asDict() orelse return out_items[0..0];
     const first_val = (try lexer.dictLookup(out_dict, "First")) orelse return out_items[0..0];
     const first_ref = first_val.asRef() orelse return out_items[0..0];
@@ -282,18 +295,21 @@ fn walkOutlineSiblings(
 
         const val = try doc.resolveObjNoDecrypt(ref, scratch);
         const dict = val.asDict() orelse break;
+        const child_scratch = types.scratchAfter(scratch, dict);
 
         if (count.* < out_items.len) {
             var item = OutlineItem{ .ref = ref, .depth = depth };
             if (try lexer.dictLookup(dict, "Title")) |tv| {
-                if (tv.asString()) |sv| {
+                const str_ref = tv.asRef() orelse ref;
+                const resolved_tv = doc.resolve(tv, child_scratch) catch .null_val;
+                if (resolved_tv.asString()) |sv| {
                     var raw_buf: [256]u8 = undefined;
-                    const raw = doc.decodeStringBytes(sv, ref.num, ref.gen, &raw_buf) catch &.{};
+                    const raw = doc.decodeStringBytes(sv, str_ref.num, str_ref.gen, &raw_buf) catch &.{};
                     const utf8 = decodePdfTextString(raw, &item.title.data) catch item.title.data[0..0];
                     item.title.len = utf8.len;
                 }
             }
-            if (try resolveOutlineDest(doc, dict, scratch)) |dest_ref| {
+            if (try resolveOutlineDest(doc, dict, child_scratch)) |dest_ref| {
                 item.dest_ref = dest_ref;
                 for (pages) |pg| {
                     if (pg.ref.eql(dest_ref)) {
@@ -306,12 +322,12 @@ fn walkOutlineSiblings(
             count.* += 1;
         }
 
-        if (try lexer.dictLookup(dict, "First")) |fv| {
-            if (fv.asRef()) |child_ref| {
-                try walkOutlineSiblings(doc, pages, child_ref, depth + 1, out_items, count, visited, vis_len, scratch);
-            }
+        const first_child_ref = if (try lexer.dictLookup(dict, "First")) |fv| fv.asRef() else null;
+        const next_ref = if (try lexer.dictLookup(dict, "Next")) |nv| nv.asRef() else null;
+        if (first_child_ref) |child_ref| {
+            try walkOutlineSiblings(doc, pages, child_ref, depth + 1, out_items, count, visited, vis_len, scratch);
         }
-        cur_opt = if (try lexer.dictLookup(dict, "Next")) |nv| nv.asRef() else null;
+        cur_opt = next_ref;
     }
 }
 
@@ -326,8 +342,9 @@ fn resolveOutlineDest(doc: *const xref.Document, dict: []const u8, scratch: []u8
     if (try lexer.dictLookup(dict, "A")) |av| {
         const res = try doc.resolve(av, scratch);
         if (res.asDict()) |ad| {
+            const ad_work = types.scratchAfter(scratch, ad);
             if (try lexer.dictLookup(ad, "D")) |dv| {
-                const dres = try doc.resolve(dv, scratch);
+                const dres = try doc.resolve(dv, ad_work);
                 if (dres.asArray()) |arr| {
                     var it = lexer.ArrayIter.init(arr);
                     if (try it.next()) |first| return first.asRef();
@@ -344,14 +361,15 @@ pub fn extractMetadata(doc: *const xref.Document, scratch: []u8) PdfError!Metada
     if (doc.info_ref) |iref| {
         const val = try doc.resolveObjNoDecrypt(iref, scratch);
         if (val.asDict()) |dict| {
-            meta.title.len = readInfoField(doc, dict, "Title", iref, &meta.title.data);
-            meta.author.len = readInfoField(doc, dict, "Author", iref, &meta.author.data);
-            meta.subject.len = readInfoField(doc, dict, "Subject", iref, &meta.subject.data);
-            meta.keywords.len = readInfoField(doc, dict, "Keywords", iref, &meta.keywords.data);
-            meta.creator.len = readInfoField(doc, dict, "Creator", iref, &meta.creator.data);
-            meta.producer.len = readInfoField(doc, dict, "Producer", iref, &meta.producer.data);
-            meta.creation_date.len = readInfoField(doc, dict, "CreationDate", iref, &meta.creation_date.data);
-            meta.mod_date.len = readInfoField(doc, dict, "ModDate", iref, &meta.mod_date.data);
+            const info_work = types.scratchAfter(scratch, dict);
+            meta.title.len = readInfoField(doc, dict, "Title", iref, &meta.title.data, info_work);
+            meta.author.len = readInfoField(doc, dict, "Author", iref, &meta.author.data, info_work);
+            meta.subject.len = readInfoField(doc, dict, "Subject", iref, &meta.subject.data, info_work);
+            meta.keywords.len = readInfoField(doc, dict, "Keywords", iref, &meta.keywords.data, info_work);
+            meta.creator.len = readInfoField(doc, dict, "Creator", iref, &meta.creator.data, info_work);
+            meta.producer.len = readInfoField(doc, dict, "Producer", iref, &meta.producer.data, info_work);
+            meta.creation_date.len = readInfoField(doc, dict, "CreationDate", iref, &meta.creation_date.data, info_work);
+            meta.mod_date.len = readInfoField(doc, dict, "ModDate", iref, &meta.mod_date.data, info_work);
         }
     }
 
@@ -380,16 +398,12 @@ pub fn extractMetadata(doc: *const xref.Document, scratch: []u8) PdfError!Metada
                                     if (xmp_opt) |xmp| {
                                         if (meta.title.len == 0) {
                                             if (extractXmpTag(xmp, "dc:title")) |t| {
-                                                const n = @min(t.len, meta.title.data.len);
-                                                @memcpy(meta.title.data[0..n], t[0..n]);
-                                                meta.title.len = n;
+                                                meta.title.len = types.copyUtf8Truncated(&meta.title.data, t);
                                             }
                                         }
                                         if (meta.author.len == 0) {
                                             if (extractXmpTag(xmp, "dc:creator")) |a| {
-                                                const n = @min(a.len, meta.author.data.len);
-                                                @memcpy(meta.author.data[0..n], a[0..n]);
-                                                meta.author.len = n;
+                                                meta.author.len = types.copyUtf8Truncated(&meta.author.data, a);
                                             }
                                         }
                                     }
@@ -410,11 +424,14 @@ fn readInfoField(
     key: []const u8,
     ref: lexer.ObjRef,
     out: []u8,
+    scratch: []u8,
 ) usize {
     const v = (lexer.dictLookup(dict, key) catch return 0) orelse return 0;
-    const sv = v.asString() orelse return 0;
+    const str_ref = v.asRef() orelse ref;
+    const resolved = doc.resolve(v, scratch) catch return 0;
+    const sv = resolved.asString() orelse return 0;
     var raw_buf: [256]u8 = undefined;
-    const raw = doc.decodeStringBytes(sv, ref.num, ref.gen, &raw_buf) catch return 0;
+    const raw = doc.decodeStringBytes(sv, str_ref.num, str_ref.gen, &raw_buf) catch return 0;
     const utf8 = decodePdfTextString(raw, out) catch return 0;
     return utf8.len;
 }
@@ -441,8 +458,7 @@ pub fn extractXmpTag(xmp: []const u8, tag: []const u8) ?[]const u8 {
 pub fn decodePdfTextString(raw: []const u8, out: []u8) PdfError![]u8 {
     if (raw.len >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF) {
         const s = raw[3..];
-        const take = @min(s.len, out.len);
-        @memcpy(out[0..take], s[0..take]);
+        const take = types.copyUtf8Truncated(out, s);
         return out[0..take];
     }
     if (raw.len >= 2 and raw[0] == 0xFE and raw[1] == 0xFF) {
@@ -479,7 +495,7 @@ pub fn decodePdfTextString(raw: []const u8, out: []u8) PdfError![]u8 {
     return out[0..w];
 }
 
-fn pdfDocToUnicode(b: u8) u21 {
+pub fn pdfDocToUnicode(b: u8) u21 {
     if (b < 0x80 or b >= 0xA1) return b;
     return switch (b) {
         0x80 => 0x2022, // bullet

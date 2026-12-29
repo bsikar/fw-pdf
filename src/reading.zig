@@ -241,77 +241,226 @@ const TextSpan = struct {
     len: u16,
 };
 
+/// Caller-owned zero-heap workspace for `extractReflowTextWithWorkspace` so
+/// embedded Cortex-M85 callers can keep interpreter & span tables off the stack.
+pub const ReflowWorkspace = struct {
+    interp: content.Interpreter = content.Interpreter.init(Matrix.identity),
+    spans: [256]TextSpan = undefined,
+    text_pool: [8192]u8 = undefined,
+    cached_font: font_mod.PdfFont = .{},
+};
+
 const ReflowCollector = struct {
     doc: *const xref.Document,
     resources_dict: ?[]const u8,
     scratch: []u8,
+    ws: *ReflowWorkspace,
     cached_font_name: types.FixedBuf(32) = .{},
-    cached_font: font_mod.PdfFont = .{},
     has_cached: bool = false,
-    spans: [256]TextSpan = undefined,
     span_len: usize = 0,
-    text_pool: [8192]u8 = undefined,
     pool_len: usize = 0,
+    active_forms: [8]lexer.ObjRef = undefined,
+    active_form_len: u8 = 0,
+    form_calls: u32 = 0,
+    ops_budget: usize = 200_000,
+    form_err: ?PdfError = null,
+
+    fn sink(self: *ReflowCollector) content.RenderSink {
+        return .{
+            .ctx = self,
+            .onTextRun = ReflowCollector.onTextRun,
+            .onXObject = ReflowCollector.onXObject,
+        };
+    }
 
     fn resolveFont(self: *ReflowCollector, name: []const u8) *const font_mod.PdfFont {
         if (self.has_cached and std.mem.eql(u8, self.cached_font_name.slice(), name)) {
-            return &self.cached_font;
+            return &self.ws.cached_font;
         }
-        self.cached_font = .{};
+        self.ws.cached_font = .{};
         self.cached_font_name.clear();
         self.cached_font_name.appendSlice(name[0..@min(name.len, 32)]) catch {};
         self.has_cached = true;
 
-        const res_d = self.resources_dict orelse return &self.cached_font;
-        const f_entry = (lexer.dictLookup(res_d, "Font") catch null) orelse return &self.cached_font;
-        const f_tbl_v = self.doc.resolve(f_entry, self.scratch) catch return &self.cached_font;
-        const f_tbl = f_tbl_v.asDict() orelse return &self.cached_font;
-        const fv = (lexer.dictLookup(f_tbl, name) catch null) orelse return &self.cached_font;
-        const fobj = self.doc.resolve(fv, self.scratch) catch return &self.cached_font;
-        const fdict = fobj.asDict() orelse return &self.cached_font;
-        self.cached_font = font_mod.PdfFont.parse(self.doc, fdict, self.scratch) catch .{};
-        return &self.cached_font;
+        const res_d = self.resources_dict orelse return &self.ws.cached_font;
+        const f_entry = (lexer.dictLookup(res_d, "Font") catch null) orelse return &self.ws.cached_font;
+        const f_tbl_v = self.doc.resolve(f_entry, self.scratch) catch return &self.ws.cached_font;
+        const f_tbl = f_tbl_v.asDict() orelse return &self.ws.cached_font;
+        const tbl_work = types.scratchAfter(self.scratch, f_tbl);
+        const fv = (lexer.dictLookup(f_tbl, name) catch null) orelse return &self.ws.cached_font;
+        const fobj = self.doc.resolve(fv, tbl_work) catch return &self.ws.cached_font;
+        const fdict = fobj.asDict() orelse return &self.ws.cached_font;
+        self.ws.cached_font = font_mod.PdfFont.parse(self.doc, fdict, tbl_work) catch .{};
+        return &self.ws.cached_font;
     }
 
     fn onTextRun(ptr: *anyopaque, st: *const content.GraphicsState, tm: Matrix, raw: []const u8) f32 {
         const self: *ReflowCollector = @ptrCast(@alignCast(ptr));
         const pf = self.resolveFont(st.font_name.slice());
         var tmp: [512]u8 = undefined;
-        const utf8 = pf.decodeText(raw, &tmp) catch raw;
+        var w_utf8: usize = 0;
 
         const hscale = st.horiz_scale / 100.0;
         var adv: f32 = 0.0;
         var i: usize = 0;
-        while (i < utf8.len) {
-            const seq = std.unicode.utf8ByteSequenceLength(utf8[i]) catch 1;
-            const end = @min(i + seq, utf8.len);
-            const cp: u21 = std.unicode.utf8Decode(utf8[i..end]) catch '?';
-            i = end;
-            adv += (pf.glyphWidth(@intCast(@min(cp, 0xFFFF))) / 1000.0) * st.font_size * hscale;
+        while (pf.nextGlyph(raw, &i)) |g| {
+            adv += (pf.glyphWidth(g.code) / 1000.0) * st.font_size * hscale;
             adv += st.char_space * hscale;
-            if (cp == ' ') adv += st.word_space * hscale;
+            if (g.code == ' ' or g.cp == ' ') adv += st.word_space * hscale;
+            if (g.cp != 0) {
+                var enc: [4]u8 = undefined;
+                if (std.unicode.utf8Encode(g.cp, &enc)) |n| {
+                    if (n <= tmp.len - w_utf8) {
+                        @memcpy(tmp[w_utf8 .. w_utf8 + n], enc[0..n]);
+                        w_utf8 += n;
+                    }
+                } else |_| {}
+            }
         }
+        const utf8 = tmp[0..w_utf8];
 
-        if (utf8.len > 0 and self.span_len < self.spans.len and utf8.len <= self.text_pool.len - self.pool_len) {
+        if (utf8.len > 0 and self.span_len < self.ws.spans.len and utf8.len <= self.ws.text_pool.len - self.pool_len) {
             const combined = tm.multiply(st.ctm);
             const start_pt = combined.transformPoint(.{ .x = 0, .y = st.rise });
             const end_pt = combined.transformPoint(.{ .x = adv, .y = st.rise });
-            const off: u16 = @intCast(self.pool_len);
-            @memcpy(self.text_pool[self.pool_len .. self.pool_len + utf8.len], utf8);
-            self.pool_len += utf8.len;
-            const raw_fs = @abs(st.font_size * @sqrt(@abs(combined.determinant())));
-            const safe_fs = if (std.math.isFinite(raw_fs)) @max(1.0, raw_fs) else 1.0;
-            self.spans[self.span_len] = .{
-                .x = start_pt.x,
-                .y = start_pt.y,
-                .end_x = end_pt.x,
-                .font_size = safe_fs,
-                .off = off,
-                .len = @intCast(utf8.len),
-            };
-            self.span_len += 1;
+            if (std.math.isFinite(start_pt.x) and std.math.isFinite(start_pt.y) and std.math.isFinite(end_pt.x)) {
+                const off: u16 = @intCast(self.pool_len);
+                @memcpy(self.ws.text_pool[self.pool_len .. self.pool_len + utf8.len], utf8);
+                self.pool_len += utf8.len;
+                const raw_fs = @abs(st.font_size * @sqrt(@abs(combined.determinant())));
+                const safe_fs = if (std.math.isFinite(raw_fs)) @max(1.0, raw_fs) else 1.0;
+                self.ws.spans[self.span_len] = .{
+                    .x = start_pt.x,
+                    .y = start_pt.y,
+                    .end_x = end_pt.x,
+                    .font_size = safe_fs,
+                    .off = off,
+                    .len = @intCast(utf8.len),
+                };
+                self.span_len += 1;
+            }
         }
         return adv;
+    }
+
+    fn onXObject(ptr: *anyopaque, st: *const content.GraphicsState, name: []const u8) void {
+        const self: *ReflowCollector = @ptrCast(@alignCast(ptr));
+        if (self.form_err != null) return;
+        const res_d = self.resources_dict orelse return;
+        const xobj_entry = (lexer.dictLookup(res_d, "XObject") catch null) orelse return;
+        const xobj_tbl_val = self.doc.resolve(xobj_entry, self.scratch) catch return;
+        const xobj_tbl = xobj_tbl_val.asDict() orelse return;
+        const tbl_work = types.scratchAfter(self.scratch, xobj_tbl);
+        const ref_val = (lexer.dictLookup(xobj_tbl, name) catch null) orelse return;
+        const ref = ref_val.asRef() orelse return;
+        const obj = self.doc.resolveObjNoDecrypt(ref, tbl_work) catch return;
+        const stm = switch (obj) {
+            .stream => |s| s,
+            else => return,
+        };
+        const sub_val = (lexer.dictLookup(stm.dict_bytes, "Subtype") catch null) orelse return;
+        const sub = sub_val.asName() orelse return;
+        if (!lexer.nameEql(sub, "Form")) return;
+
+        for (self.active_forms[0..self.active_form_len]) |active| {
+            if (active.eql(ref)) {
+                if (self.form_err == null) self.form_err = PdfError.CycleDetected;
+                return;
+            }
+        }
+        if (self.active_form_len >= self.active_forms.len) {
+            if (self.form_err == null) self.form_err = PdfError.DepthExceeded;
+            return;
+        }
+        if (self.form_calls >= 256) {
+            if (self.form_err == null) self.form_err = PdfError.LimitExceeded;
+            return;
+        }
+        self.form_calls += 1;
+
+        var form_m = Matrix.identity;
+        if (lexer.dictLookup(stm.dict_bytes, "Matrix") catch null) |mv| {
+            const mres = self.doc.resolve(mv, self.scratch) catch .null_val;
+            if (mres.asArray()) |arr| {
+                var it = lexer.ArrayIter.init(arr);
+                var vals: [6]f32 = .{ 1, 0, 0, 1, 0, 0 };
+                for (0..6) |k| {
+                    if (it.next() catch null) |v| vals[k] = v.asF32() orelse vals[k];
+                }
+                const cand = Matrix{ .a = vals[0], .b = vals[1], .c = vals[2], .d = vals[3], .e = vals[4], .f = vals[5] };
+                if (cand.isFinite()) form_m = cand;
+            }
+        }
+
+        const has_filter = (lexer.dictLookup(stm.dict_bytes, "Filter") catch null) != null;
+        var content_bytes: []const u8 = stm.raw_data;
+        var child_scratch = self.scratch;
+        if (self.doc.sec != null or has_filter) {
+            if (self.scratch.len < 256) return;
+            const half = self.scratch.len / 2;
+            content_bytes = self.doc.decodeStreamBytes(
+                stm,
+                ref.num,
+                ref.gen,
+                self.scratch[0..half],
+                self.scratch[half..],
+            ) catch return;
+            child_scratch = self.scratch[content_bytes.len..];
+        }
+
+        const saved_scratch = self.scratch;
+        const saved_res = self.resources_dict;
+        const saved_active_len = self.active_form_len;
+        const saved_gtop = self.ws.interp.gtop;
+        const saved_goverflow = self.ws.interp.gstack_overflow;
+        const saved_in_text = self.ws.interp.in_text;
+        const saved_tm = self.ws.interp.text_matrix;
+        const saved_tlm = self.ws.interp.text_line_matrix;
+        const saved_op_len = self.ws.interp.op_len;
+        const saved_state = st.*;
+        var changed_res = false;
+        if (self.ws.interp.gtop + 1 < content.max_gstack) self.ws.interp.gtop += 1;
+        defer {
+            self.scratch = saved_scratch;
+            self.resources_dict = saved_res;
+            self.active_form_len = saved_active_len;
+            if (changed_res) self.has_cached = false;
+            self.ws.interp.gtop = saved_gtop;
+            self.ws.interp.gstack[saved_gtop] = saved_state;
+            self.ws.interp.gstack_overflow = saved_goverflow;
+            self.ws.interp.in_text = saved_in_text;
+            self.ws.interp.text_matrix = saved_tm;
+            self.ws.interp.text_line_matrix = saved_tlm;
+            self.ws.interp.op_len = saved_op_len;
+        }
+
+        self.active_forms[self.active_form_len] = ref;
+        self.active_form_len += 1;
+        self.scratch = child_scratch;
+        if (lexer.dictLookup(stm.dict_bytes, "Resources") catch null) |rv| {
+            if (self.doc.resolve(rv, self.scratch)) |resolved| {
+                if (resolved.asDict()) |d| {
+                    self.resources_dict = d;
+                    self.has_cached = false;
+                    changed_res = true;
+                    self.scratch = types.scratchAfter(self.scratch, d);
+                }
+            } else |_| {}
+        }
+
+        var child_state = saved_state;
+        const next_ctm = form_m.multiply(saved_state.ctm);
+        if (next_ctm.isFinite()) child_state.ctm = next_ctm;
+        self.ws.interp.gstack[self.ws.interp.gtop] = child_state;
+        self.ws.interp.gstack_overflow = 0;
+        self.ws.interp.in_text = false;
+        self.ws.interp.text_matrix = Matrix.identity;
+        self.ws.interp.text_line_matrix = Matrix.identity;
+        self.ws.interp.op_len = 0;
+
+        self.ws.interp.executeWithBudget(content_bytes, self.sink(), &self.ops_budget) catch |err| {
+            if (self.form_err == null) self.form_err = err;
+        };
     }
 };
 
@@ -324,28 +473,44 @@ pub fn extractReflowText(
     content_buf: []u8,
     scratch: []u8,
 ) PdfError![]u8 {
-    const stream_bytes = try pages.loadPageContents(doc, page, content_buf, scratch);
+    var ws: ReflowWorkspace = undefined;
+    return extractReflowTextWithWorkspace(doc, page, out_utf8, content_buf, scratch, &ws);
+}
+
+/// Zero-stack variant of `extractReflowText` using a caller-owned `ReflowWorkspace`.
+pub fn extractReflowTextWithWorkspace(
+    doc: *const xref.Document,
+    page: pages.PageInfo,
+    out_utf8: []u8,
+    content_buf: []u8,
+    scratch: []u8,
+    ws: *ReflowWorkspace,
+) PdfError![]u8 {
+    var work = scratch;
+    if (page.contents_val) |cv| work = types.scratchAfter(work, cv.backingSlice());
+    if (page.resources_val) |rv| work = types.scratchAfter(work, rv.backingSlice());
+    const stream_bytes = try pages.loadPageContents(doc, page, content_buf, work);
     var res_dict: ?[]const u8 = null;
     if (page.resources_val) |rv| {
-        const resolved = try doc.resolve(rv, scratch);
+        const resolved = try doc.resolve(rv, work);
         res_dict = resolved.asDict();
+        if (res_dict) |rd| work = types.scratchAfter(work, rd);
     }
 
+    ws.interp = content.Interpreter.init(Matrix.identity);
     var collector = ReflowCollector{
         .doc = doc,
         .resources_dict = res_dict,
-        .scratch = scratch,
+        .scratch = work,
+        .ws = ws,
     };
-    var interp = content.Interpreter.init(Matrix.identity);
-    try interp.execute(stream_bytes, .{
-        .ctx = &collector,
-        .onTextRun = ReflowCollector.onTextRun,
-    });
+    try ws.interp.executeWithBudget(stream_bytes, collector.sink(), &collector.ops_budget);
+    if (collector.form_err) |err| return err;
 
     if (collector.span_len == 0) return out_utf8[0..0];
 
     // Sort spans top-to-bottom (higher PDF Y first), then left-to-right (smaller X first).
-    const spans = collector.spans[0..collector.span_len];
+    const spans = ws.spans[0..collector.span_len];
     for (1..spans.len) |i| {
         const key = spans[i];
         var j = i;
@@ -357,7 +522,7 @@ pub fn extractReflowText(
 
     var w: usize = 0;
     for (spans, 0..) |sp, idx| {
-        const text = collector.text_pool[sp.off .. sp.off + sp.len];
+        const text = ws.text_pool[sp.off .. sp.off + sp.len];
         if (idx > 0) {
             const prev = spans[idx - 1];
             const dy = prev.y - sp.y;
@@ -386,9 +551,7 @@ pub fn extractReflowText(
                 }
             }
         }
-        const take = @min(text.len, out_utf8.len - w);
-        @memcpy(out_utf8[w .. w + take], text[0..take]);
-        w += take;
+        w += types.copyUtf8Truncated(out_utf8[w..], text);
     }
     return out_utf8[0..w];
 }

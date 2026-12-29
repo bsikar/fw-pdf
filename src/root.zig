@@ -41,10 +41,12 @@ pub const ToUnicodeCMap = font.ToUnicodeCMap;
 pub const PageLayoutScanner = reading.PageLayoutScanner;
 pub const ArticleLayout = reading.ArticleLayout;
 pub const CropResult = reading.CropResult;
+pub const ReflowWorkspace = reading.ReflowWorkspace;
 pub const DjVuDocument = djvu.DjVuDocument;
 
 pub const renderPageBand = raster.renderPageBand;
 pub const extractReflowText = reading.extractReflowText;
+pub const extractReflowTextWithWorkspace = reading.extractReflowTextWithWorkspace;
 
 comptime {
     _ = types;

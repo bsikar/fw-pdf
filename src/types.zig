@@ -96,9 +96,9 @@ pub const Matrix = struct {
 
     pub fn invert(self: Matrix) ?Matrix {
         const det = self.determinant();
-        if (@abs(det) < 1e-12) return null;
+        if (!std.math.isFinite(det) or @abs(det) < 1e-12) return null;
         const inv = 1.0 / det;
-        return .{
+        const out = Matrix{
             .a = self.d * inv,
             .b = -self.b * inv,
             .c = -self.c * inv,
@@ -106,6 +106,14 @@ pub const Matrix = struct {
             .e = (self.c * self.f - self.d * self.e) * inv,
             .f = (self.b * self.e - self.a * self.f) * inv,
         };
+        if (!out.isFinite()) return null;
+        return out;
+    }
+
+    pub fn isFinite(self: Matrix) bool {
+        return std.math.isFinite(self.a) and std.math.isFinite(self.b) and
+            std.math.isFinite(self.c) and std.math.isFinite(self.d) and
+            std.math.isFinite(self.e) and std.math.isFinite(self.f);
     }
 };
 
@@ -135,10 +143,13 @@ pub const Rect = struct {
     }
 
     pub fn isEmpty(self: Rect) bool {
+        if (!std.math.isFinite(self.x0) or !std.math.isFinite(self.y0) or
+            !std.math.isFinite(self.x1) or !std.math.isFinite(self.y1)) return true;
         return self.width() <= 0 or self.height() <= 0;
     }
 
     pub fn intersect(a: Rect, b: Rect) Rect {
+        if (a.isEmpty() or b.isEmpty()) return .{};
         const na = a.normalize();
         const nb = b.normalize();
         const x0 = @max(na.x0, nb.x0);
@@ -233,7 +244,7 @@ pub const BandCanvas = struct {
         band_height: u32,
         page_height: u32,
     ) PdfError!BandCanvas {
-        if (width == 0 or band_height == 0 or page_height == 0) return PdfError.InvalidImage;
+        if (width == 0 or band_height == 0 or page_height == 0 or band_y > page_height) return PdfError.InvalidImage;
         const needed = std.math.mul(u64, width, band_height) catch return PdfError.BufferTooSmall;
         if (pixels.len < needed) return PdfError.BufferTooSmall;
         return .{
@@ -287,7 +298,7 @@ pub const BandCanvas = struct {
     }
 
     pub fn drawHLine(self: *BandCanvas, x0: i32, x1: i32, y: i32, gray: u8, alpha: u8) void {
-        if (alpha == 0 or y < 0) return;
+        if (alpha == 0 or y < 0 or self.width == 0 or self.band_height == 0) return;
         const uy: u32 = @intCast(y);
         if (uy < self.band_y or uy >= self.band_y +| self.band_height or uy >= self.page_height) return;
         const max_x: i32 = @intCast(@min(self.width, @as(u32, std.math.maxInt(i32))) - 1);
@@ -296,7 +307,10 @@ pub const BandCanvas = struct {
         if (lo > hi) return;
         if (alpha == 255) {
             const ly: usize = @intCast(uy - self.band_y);
-            const row = self.pixels[ly * self.width .. (ly + 1) * self.width];
+            const row_start = std.math.mul(usize, ly, self.width) catch return;
+            const row_end = std.math.add(usize, row_start, self.width) catch return;
+            if (row_end > self.pixels.len) return;
+            const row = self.pixels[row_start..row_end];
             const lo_u: usize = @intCast(lo);
             const hi_excl: usize = @as(usize, @intCast(hi)) + 1;
             @memset(row[lo_u..hi_excl], gray);
@@ -309,9 +323,10 @@ pub const BandCanvas = struct {
     }
 
     pub fn fillRect(self: *BandCanvas, x: i32, y: i32, w: i32, h: i32, gray: u8) void {
-        if (w <= 0 or h <= 0) return;
+        if (w <= 0 or h <= 0 or self.width == 0 or self.band_height == 0) return;
         const band_top: i64 = self.band_y;
-        const band_bot: i64 = @min(self.page_height, self.band_y +| self.band_height);
+        const max_i32_excl: i64 = @as(i64, std.math.maxInt(i32)) + 1;
+        const band_bot: i64 = @min(@as(i64, @min(self.page_height, self.band_y +| self.band_height)), max_i32_excl);
         const y0: i64 = @max(@as(i64, y), band_top);
         const y1: i64 = @min(@as(i64, y) + @as(i64, h), band_bot);
         if (y0 >= y1) return;
@@ -361,4 +376,38 @@ pub fn FixedBuf(comptime capacity: usize) type {
             self.len += bytes.len;
         }
     };
+}
+
+/// Returns the subslice of `scratch` strictly after `used` if `used` overlaps
+/// `scratch`; otherwise returns `scratch` unchanged. Used to prevent nested
+/// `ObjStm` decodes from overwriting live slices returned into caller scratch.
+pub fn scratchAfter(scratch: []u8, used: []const u8) []u8 {
+    if (used.len == 0 or scratch.len == 0) return scratch;
+    const s_start = @intFromPtr(scratch.ptr);
+    const s_end = s_start + scratch.len;
+    const u_start = @intFromPtr(used.ptr);
+    const u_end = u_start + used.len;
+    if (u_end > s_start and u_start < s_end) {
+        if (u_end >= s_end) return scratch[scratch.len..];
+        return scratch[u_end - s_start ..];
+    }
+    return scratch;
+}
+
+/// Copies up to `dst.len` bytes from `src` without splitting a multi-byte UTF-8 codepoint.
+pub fn copyUtf8Truncated(dst: []u8, src: []const u8) usize {
+    if (src.len <= dst.len) {
+        @memcpy(dst[0..src.len], src);
+        return src.len;
+    }
+    var n = dst.len;
+    // If the cut lands in the middle of a multi-byte sequence, back up to its start byte.
+    if (n > 0 and (src[n] & 0xC0) == 0x80) {
+        while (n > 0 and (src[n - 1] & 0xC0) == 0x80) {
+            n -= 1;
+        }
+        if (n > 0) n -= 1;
+    }
+    @memcpy(dst[0..n], src[0..n]);
+    return n;
 }

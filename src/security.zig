@@ -67,6 +67,7 @@ pub const SecurityHandler = struct {
         const v_int = ((try lexer.dictLookup(encrypt_dict, "V")) orelse return PdfError.UnsupportedEncryption).asInt() orelse return PdfError.UnsupportedEncryption;
         const r_int = ((try lexer.dictLookup(encrypt_dict, "R")) orelse return PdfError.UnsupportedEncryption).asInt() orelse return PdfError.UnsupportedEncryption;
         if (v_int < 1 or v_int > 5 or r_int < 2 or r_int > 6) return PdfError.UnsupportedEncryption;
+        if ((v_int == 5) != (r_int >= 5)) return PdfError.UnsupportedEncryption;
 
         h.params.v = @intCast(v_int);
         h.params.r = @intCast(r_int);
@@ -91,20 +92,35 @@ pub const SecurityHandler = struct {
             if (emv.asBool()) |b| h.params.encrypt_metadata = b;
         }
 
+        var tmp_str: [128]u8 = undefined;
         const o_sv = ((try lexer.dictLookup(encrypt_dict, "O")) orelse return PdfError.UnsupportedEncryption).asString() orelse return PdfError.UnsupportedEncryption;
-        const o_dec = try o_sv.decode(&h.params.o);
-        h.params.o_len = o_dec.len;
+        const o_dec = try o_sv.decode(&tmp_str);
+        const o_take = @min(o_dec.len, h.params.o.len);
+        @memcpy(h.params.o[0..o_take], o_dec[0..o_take]);
+        h.params.o_len = o_take;
 
         const u_sv = ((try lexer.dictLookup(encrypt_dict, "U")) orelse return PdfError.UnsupportedEncryption).asString() orelse return PdfError.UnsupportedEncryption;
-        const u_dec = try u_sv.decode(&h.params.u);
-        h.params.u_len = u_dec.len;
+        const u_dec = try u_sv.decode(&tmp_str);
+        const u_take = @min(u_dec.len, h.params.u.len);
+        @memcpy(h.params.u[0..u_take], u_dec[0..u_take]);
+        h.params.u_len = u_take;
 
         if (h.params.r >= 5) {
             if (try lexer.dictLookup(encrypt_dict, "UE")) |uev| {
-                if (uev.asString()) |sv| h.params.ue_len = (try sv.decode(&h.params.ue)).len;
+                if (uev.asString()) |sv| {
+                    const dec = try sv.decode(&tmp_str);
+                    const take = @min(dec.len, h.params.ue.len);
+                    @memcpy(h.params.ue[0..take], dec[0..take]);
+                    h.params.ue_len = take;
+                }
             }
             if (try lexer.dictLookup(encrypt_dict, "OE")) |oev| {
-                if (oev.asString()) |sv| h.params.oe_len = (try sv.decode(&h.params.oe)).len;
+                if (oev.asString()) |sv| {
+                    const dec = try sv.decode(&tmp_str);
+                    const take = @min(dec.len, h.params.oe.len);
+                    @memcpy(h.params.oe[0..take], dec[0..take]);
+                    h.params.oe_len = take;
+                }
             }
         }
 
@@ -215,7 +231,7 @@ pub const SecurityHandler = struct {
         switch (cipher) {
             .none => {
                 if (src.len > out.len) return PdfError.BufferTooSmall;
-                @memcpy(out[0..src.len], src);
+                if (out.ptr != src.ptr) @memcpy(out[0..src.len], src);
                 return out[0..src.len];
             },
             .rc4 => {
@@ -226,6 +242,7 @@ pub const SecurityHandler = struct {
                 return out[0..src.len];
             },
             .aes128 => {
+                if (src.len == 0) return out[0..0];
                 if (src.len < 32 or (src.len % 16) != 0) return PdfError.CorruptStream;
                 var okey: [16]u8 = undefined;
                 const olen = deriveObjectKey(self.file_key[0..self.file_key_len], obj_num, gen, true, &okey);
@@ -234,6 +251,7 @@ pub const SecurityHandler = struct {
                 return aes128CbcDecryptPkcs7(okey, iv, src[16..], out);
             },
             .aes256 => {
+                if (src.len == 0) return out[0..0];
                 if (src.len < 32 or (src.len % 16) != 0) return PdfError.CorruptStream;
                 if (self.file_key_len != 32) return PdfError.UnsupportedEncryption;
                 const iv = src[0..16].*;
@@ -250,15 +268,16 @@ fn resolveCiphers(p: *EncryptParams, encrypt_dict: []const u8) PdfError!void {
             p.str_cipher = .rc4;
         },
         4, 5 => {
-            const default_c: Cipher = if (p.v == 5) .aes256 else .aes128;
-            p.stm_cipher = default_c;
-            p.str_cipher = default_c;
+            // ISO 32000-1 §7.6.1 Table 20: default StmF / StrF is /Identity (no encryption).
+            const fallback_c: Cipher = if (p.v == 5) .aes256 else .aes128;
+            p.stm_cipher = .none;
+            p.str_cipher = .none;
             const cf_dict = if (try lexer.dictLookup(encrypt_dict, "CF")) |v| v.asDict() else null;
             if (try lexer.dictLookup(encrypt_dict, "StmF")) |v| {
-                if (v.asName()) |n| p.stm_cipher = try lookupCfMethod(cf_dict, n, default_c);
+                if (v.asName()) |n| p.stm_cipher = try lookupCfMethod(cf_dict, n, fallback_c);
             }
             if (try lexer.dictLookup(encrypt_dict, "StrF")) |v| {
-                if (v.asName()) |n| p.str_cipher = try lookupCfMethod(cf_dict, n, default_c);
+                if (v.asName()) |n| p.str_cipher = try lookupCfMethod(cf_dict, n, fallback_c);
             }
         },
         else => return PdfError.UnsupportedEncryption,
@@ -370,7 +389,7 @@ pub fn hashR6(password: []const u8, salt: *const [8]u8, user_key: []const u8) [3
     var unit: [127 + 64 + 48]u8 = undefined;
 
     var round: u32 = 0;
-    while (round < 256) : (round += 1) {
+    while (round < 288) : (round += 1) {
         const unit_len = pwd.len + key_len + ukey.len;
         @memcpy(unit[0..pwd.len], pwd);
         @memcpy(unit[pwd.len .. pwd.len + key_len], k[0..key_len]);
@@ -458,8 +477,8 @@ pub fn rc4Apply(key: []const u8, src: []const u8, out: []u8) void {
 
 pub fn aes128CbcEncryptPkcs7(key: [16]u8, iv: [16]u8, plain: []const u8, out: []u8) PdfError![]u8 {
     const pad: usize = 16 - (plain.len % 16);
-    const total = plain.len + pad;
-    if (out.len < 16 + total) return PdfError.BufferTooSmall;
+    const total = std.math.add(usize, plain.len, pad) catch return PdfError.BufferTooSmall;
+    if (out.len < 16 or out.len - 16 < total) return PdfError.BufferTooSmall;
     @memcpy(out[0..16], &iv);
     const ctx = Aes128.initEnc(key);
     var prev = iv;
@@ -483,10 +502,11 @@ pub fn aes128CbcDecryptPkcs7(key: [16]u8, iv: [16]u8, cipher: []const u8, out: [
     var prev = iv;
     var pos: usize = 0;
     while (pos < cipher.len) : (pos += 16) {
+        const ct_blk = cipher[pos..][0..16].*;
         var dec: [16]u8 = undefined;
-        ctx.decrypt(&dec, cipher[pos..][0..16]);
+        ctx.decrypt(&dec, &ct_blk);
         for (0..16) |j| out[pos + j] = dec[j] ^ prev[j];
-        prev = cipher[pos..][0..16].*;
+        prev = ct_blk;
     }
     return unpadPkcs7(out[0..cipher.len]);
 }
@@ -513,18 +533,19 @@ pub fn aes256CbcDecryptRaw(key: [32]u8, iv: [16]u8, cipher: []const u8, out: []u
     var prev = iv;
     var pos: usize = 0;
     while (pos < cipher.len) : (pos += 16) {
+        const ct_blk = cipher[pos..][0..16].*;
         var dec: [16]u8 = undefined;
-        ctx.decrypt(&dec, cipher[pos..][0..16]);
+        ctx.decrypt(&dec, &ct_blk);
         for (0..16) |j| out[pos + j] = dec[j] ^ prev[j];
-        prev = cipher[pos..][0..16].*;
+        prev = ct_blk;
     }
     return out[0..cipher.len];
 }
 
 pub fn aes256CbcEncryptPkcs7(key: [32]u8, iv: [16]u8, plain: []const u8, out: []u8) PdfError![]u8 {
     const pad: usize = 16 - (plain.len % 16);
-    const total = plain.len + pad;
-    if (out.len < 16 + total) return PdfError.BufferTooSmall;
+    const total = std.math.add(usize, plain.len, pad) catch return PdfError.BufferTooSmall;
+    if (out.len < 16 or out.len - 16 < total) return PdfError.BufferTooSmall;
     @memcpy(out[0..16], &iv);
     const ctx = Aes256.initEnc(key);
     var prev = iv;

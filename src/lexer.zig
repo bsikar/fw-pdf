@@ -76,7 +76,9 @@ pub const Value = union(enum) {
     pub fn asF32(self: Value) ?f32 {
         const f = self.asFloat() orelse return null;
         if (!std.math.isFinite(f)) return null;
-        return @floatCast(f);
+        const out: f32 = @floatCast(f);
+        if (!std.math.isFinite(out)) return null;
+        return out;
     }
 
     pub fn asName(self: Value) ?[]const u8 {
@@ -119,6 +121,18 @@ pub const Value = union(enum) {
         return switch (self) {
             .string => |s| s,
             else => null,
+        };
+    }
+
+    /// Returns the backing byte slice of a value if it borrows external memory.
+    pub fn backingSlice(self: Value) []const u8 {
+        return switch (self) {
+            .name => |n| n,
+            .string => |s| s.raw,
+            .array => |a| a,
+            .dict => |d| d,
+            .stream => |s| s.dict_bytes,
+            else => &.{},
         };
     }
 };
@@ -191,9 +205,27 @@ pub fn nameEql(raw: []const u8, expected: []const u8) bool {
     if (std.mem.indexOfScalar(u8, raw, '#') == null) {
         return std.mem.eql(u8, raw, expected);
     }
-    var buf: [128]u8 = undefined;
-    const decoded = decodeName(raw, &buf) catch return false;
-    return std.mem.eql(u8, decoded, expected);
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < raw.len) {
+        if (j >= expected.len) return false;
+        var decoded_byte = raw[i];
+        if (raw[i] == '#' and i + 2 < raw.len) {
+            if (hexVal(raw[i + 1])) |hi| {
+                if (hexVal(raw[i + 2])) |lo| {
+                    decoded_byte = (@as(u8, hi) << 4) | lo;
+                    i += 3;
+                    if (decoded_byte != expected[j]) return false;
+                    j += 1;
+                    continue;
+                }
+            }
+        }
+        if (decoded_byte != expected[j]) return false;
+        i += 1;
+        j += 1;
+    }
+    return j == expected.len;
 }
 
 pub fn decodeLiteralString(raw: []const u8, out: []u8) PdfError![]u8 {
@@ -588,6 +620,10 @@ pub const ArrayIter = struct {
 };
 
 pub fn parseIndirectObject(data: []const u8, offset: usize) PdfError!IndirectObject {
+    return parseIndirectObjectWithLength(data, offset, null);
+}
+
+pub fn parseIndirectObjectWithLength(data: []const u8, offset: usize, override_len: ?u32) PdfError!IndirectObject {
     if (offset >= data.len) return PdfError.OutOfBounds;
     var lex = Lexer.initAt(data, offset);
     const t_num = try lex.nextToken();
@@ -616,7 +652,7 @@ pub fn parseIndirectObject(data: []const u8, offset: usize) PdfError!IndirectObj
         var s_pos = lex.pos;
         if (s_pos < data.len and data[s_pos] == '\r') s_pos += 1;
         if (s_pos < data.len and data[s_pos] == '\n') s_pos += 1;
-        const stream_slice = try extractStreamSlice(data, s_pos, dict_bytes);
+        const stream_slice = try extractStreamSlice(data, s_pos, dict_bytes, override_len);
         return .{
             .num = num,
             .gen = gen,
@@ -634,21 +670,24 @@ pub fn parseIndirectObject(data: []const u8, offset: usize) PdfError!IndirectObj
 
 const StreamSlice = struct { data: []const u8, end_pos: usize };
 
-fn extractStreamSlice(data: []const u8, start: usize, dict_bytes: []const u8) PdfError!StreamSlice {
+fn extractStreamSlice(data: []const u8, start: usize, dict_bytes: []const u8, override_len: ?u32) PdfError!StreamSlice {
     if (start > data.len) return PdfError.UnexpectedEof;
-    if (try dictLookup(dict_bytes, "Length")) |len_val| {
-        if (len_val.asU32()) |decl_len| {
-            if (std.math.add(usize, start, decl_len)) |end| {
-                if (end <= data.len) {
-                    var check = end;
-                    if (check < data.len and data[check] == '\r') check += 1;
-                    if (check < data.len and data[check] == '\n') check += 1;
-                    if (std.mem.startsWith(u8, data[check..], "endstream")) {
-                        return .{ .data = data[start..end], .end_pos = check + 9 };
-                    }
-                }
-            } else |_| {}
+    const decl_len_opt: ?u32 = override_len orelse blk: {
+        if (try dictLookup(dict_bytes, "Length")) |len_val| {
+            break :blk len_val.asU32();
         }
+        break :blk null;
+    };
+    if (decl_len_opt) |decl_len| {
+        if (std.math.add(usize, start, decl_len)) |end| {
+            if (end <= data.len) {
+                var check = end;
+                while (check < data.len and isWhitespace(data[check])) check += 1;
+                if (std.mem.startsWith(u8, data[check..], "endstream")) {
+                    return .{ .data = data[start..end], .end_pos = check + 9 };
+                }
+            }
+        } else |_| {}
     }
     const found = std.mem.indexOfPos(u8, data, start, "endstream") orelse return PdfError.UnexpectedEof;
     var end = found;

@@ -154,12 +154,12 @@ const MsbReader = struct {
         }
     }
 
-    fn peek(self: *MsbReader, n: u5) ?u16 {
+    fn peek(self: *MsbReader, n: u5) ?u32 {
         self.ensure(n);
         if (self.bit_cnt < n) return null;
         const shift: u5 = self.bit_cnt - n;
         const mask: u32 = (@as(u32, 1) << n) - 1;
-        return @intCast((self.bit_buf >> shift) & mask);
+        return (self.bit_buf >> shift) & mask;
     }
 
     fn consume(self: *MsbReader, n: u5) void {
@@ -217,25 +217,37 @@ fn decodeRun(br: *MsbReader, is_black: bool) PdfError!u32 {
 }
 
 fn skipEol(br: *MsbReader) bool {
+    const saved = br.*;
     var zeros: u32 = 0;
     while (br.peek(1)) |b| {
         if (b == 0) {
             br.consume(1);
             zeros += 1;
-            if (zeros > 64) return false;
+            if (zeros > 64) {
+                br.* = saved;
+                return false;
+            }
         } else if (zeros >= 11) {
             br.consume(1);
             return true;
         } else {
+            br.* = saved;
             return false;
         }
     }
+    br.* = saved;
     return false;
 }
 
 const Mode2D = enum { pass, horizontal, v0, vr1, vr2, vr3, vl1, vl2, vl3, eofb };
 
 fn decode2DMode(br: *MsbReader) PdfError!Mode2D {
+    if (br.peek(24)) |b24| {
+        if (b24 == 0x001001) {
+            br.consume(24);
+            return .eofb;
+        }
+    }
     if (br.peek(12)) |b12| {
         if (b12 == 0x001) {
             br.consume(12);
@@ -294,39 +306,65 @@ fn decode2DMode(br: *MsbReader) PdfError!Mode2D {
     return PdfError.CorruptStream;
 }
 
-fn findB1(ref_line: []const u1, cols: u32, a0_pos: i32, cur_color: u1) u32 {
+/// Bit-packed scanline buffer (512 bytes for 4096 pixels instead of 4096 bytes).
+const RowBits = struct {
+    bytes: [max_columns / 8]u8 = @splat(0),
+
+    fn clear(self: *RowBits, cols: u32) void {
+        const stride = (cols + 7) / 8;
+        @memset(self.bytes[0..stride], 0);
+    }
+
+    fn get(self: *const RowBits, x: u32) u1 {
+        return @intCast((self.bytes[x >> 3] >> @intCast(7 - (x & 7))) & 1);
+    }
+
+    fn setRange(self: *RowBits, start: u32, end: u32) void {
+        var x = start;
+        while (x < end) : (x += 1) {
+            self.bytes[x >> 3] |= @as(u8, 0x80) >> @intCast(x & 7);
+        }
+    }
+
+    fn copyFrom(self: *RowBits, src: *const RowBits, cols: u32) void {
+        const stride = (cols + 7) / 8;
+        @memcpy(self.bytes[0..stride], src.bytes[0..stride]);
+    }
+};
+
+fn findB1(ref_line: *const RowBits, cols: u32, a0_pos: i32, cur_color: u1) u32 {
     const start: u32 = if (a0_pos < 0) 0 else @intCast(a0_pos);
     var x = start;
-    if (a0_pos >= 0 and x < cols and ref_line[x] != cur_color) {
-        while (x < cols and ref_line[x] != cur_color) : (x += 1) {}
+    if (a0_pos >= 0 and x < cols and ref_line.get(x) != cur_color) {
+        while (x < cols and ref_line.get(x) != cur_color) : (x += 1) {}
     }
-    while (x < cols and ref_line[x] == cur_color) : (x += 1) {}
+    while (x < cols and ref_line.get(x) == cur_color) : (x += 1) {}
     return x;
 }
 
-fn findB2(ref_line: []const u1, cols: u32, b1: u32) u32 {
+fn findB2(ref_line: *const RowBits, cols: u32, b1: u32) u32 {
     if (b1 >= cols) return cols;
-    const c = ref_line[b1];
+    const c = ref_line.get(b1);
     var x = b1;
-    while (x < cols and ref_line[x] == c) : (x += 1) {}
+    while (x < cols and ref_line.get(x) == c) : (x += 1) {}
     return x;
 }
 
-fn decode1DRow(br: *MsbReader, row: []u1, cols: u32) PdfError!void {
-    @memset(row[0..cols], 0);
+fn decode1DRow(br: *MsbReader, row: *RowBits, cols: u32) PdfError!void {
+    row.clear(cols);
     var x: u32 = 0;
     var is_black = false;
     while (x < cols) {
         const run = try decodeRun(br, is_black);
         const end = @min(cols, x + run);
-        if (is_black) @memset(row[x..end], 1);
+        if (is_black) row.setRange(x, end);
         x = end;
         is_black = !is_black;
     }
 }
 
-fn decode2DRow(br: *MsbReader, ref_row: []const u1, cur_row: []u1, cols: u32) PdfError!bool {
-    @memset(cur_row[0..cols], 0);
+fn decode2DRow(br: *MsbReader, ref_row: *const RowBits, cur_row: *RowBits, cols: u32) PdfError!bool {
+    cur_row.clear(cols);
     var a0: i32 = -1;
     var cur_color: u1 = 0;
     var guard: u32 = 0;
@@ -341,7 +379,7 @@ fn decode2DRow(br: *MsbReader, ref_row: []const u1, cur_row: []u1, cols: u32) Pd
                 const b1 = findB1(ref_row, cols, a0, cur_color);
                 const b2 = findB2(ref_row, cols, b1);
                 const from: u32 = if (a0 < 0) 0 else @intCast(a0);
-                if (cur_color == 1 and b2 > from) @memset(cur_row[from..b2], 1);
+                if (cur_color == 1 and b2 > from) cur_row.setRange(from, b2);
                 a0 = @intCast(b2);
             },
             .horizontal => {
@@ -351,9 +389,9 @@ fn decode2DRow(br: *MsbReader, ref_row: []const u1, cur_row: []u1, cols: u32) Pd
                 const mid = @min(cols, from + r1);
                 const end = @min(cols, mid + r2);
                 if (cur_color == 1) {
-                    @memset(cur_row[from..mid], 1);
+                    cur_row.setRange(from, mid);
                 } else {
-                    @memset(cur_row[mid..end], 1);
+                    cur_row.setRange(mid, end);
                 }
                 a0 = @intCast(end);
             },
@@ -371,9 +409,10 @@ fn decode2DRow(br: *MsbReader, ref_row: []const u1, cur_row: []u1, cols: u32) Pd
                 };
                 const target_i = @as(i32, @intCast(b1)) + delta;
                 if (target_i < 0 or target_i > @as(i32, @intCast(cols))) return PdfError.CorruptStream;
+                if (a0 >= 0 and target_i <= a0) return PdfError.CorruptStream;
                 const from: u32 = if (a0 < 0) 0 else @intCast(a0);
                 const to: u32 = @intCast(target_i);
-                if (cur_color == 1 and to > from) @memset(cur_row[from..to], 1);
+                if (cur_color == 1 and to > from) cur_row.setRange(from, to);
                 a0 = @intCast(to);
                 cur_color ^= 1;
             },
@@ -382,14 +421,18 @@ fn decode2DRow(br: *MsbReader, ref_row: []const u1, cur_row: []u1, cols: u32) Pd
     return true;
 }
 
-fn packRow(row: []const u1, cols: u32, black_is_1: bool, dst: []u8) void {
+fn packRow(row: *const RowBits, cols: u32, black_is_1: bool, dst: []u8) void {
     const stride = (cols + 7) / 8;
-    @memset(dst[0..stride], 0);
-    for (0..cols) |x| {
-        const is_black = row[x] == 1;
-        const bit_val: u1 = if (black_is_1) @intFromBool(is_black) else @intFromBool(!is_black);
-        if (bit_val == 1) {
-            dst[x >> 3] |= @as(u8, 0x80) >> @intCast(x & 7);
+    if (black_is_1) {
+        @memcpy(dst[0..stride], row.bytes[0..stride]);
+    } else {
+        for (0..stride) |i| {
+            dst[i] = ~row.bytes[i];
+        }
+        const rem: u3 = @intCast(cols & 7);
+        if (rem != 0) {
+            const mask: u8 = @as(u8, 0xFF) << @intCast(8 - @as(u4, rem));
+            dst[stride - 1] &= mask;
         }
     }
 }
@@ -399,13 +442,14 @@ pub fn decode(src: []const u8, params: Params, out: []u8) PdfError![]u8 {
     if (params.columns == 0 or params.columns > max_columns) return PdfError.InvalidImage;
     const cols = params.columns;
     const stride: usize = (cols + 7) / 8;
+    if (out.len < stride) return PdfError.BufferTooSmall;
     const max_rows: u32 = if (params.rows > 0) params.rows else @intCast(@min(out.len / stride, 4096));
     const need_bytes = std.math.mul(usize, stride, @as(usize, max_rows)) catch return PdfError.BufferTooSmall;
     if (out.len < need_bytes) return PdfError.BufferTooSmall;
 
     var br = MsbReader{ .data = src };
-    var ref_row: [max_columns]u1 = @splat(0);
-    var cur_row: [max_columns]u1 = @splat(0);
+    var ref_row = RowBits{};
+    var cur_row = RowBits{};
 
     var row_idx: u32 = 0;
     while (row_idx < max_rows) {
@@ -414,7 +458,12 @@ pub fn decode(src: []const u8, params: Params, out: []u8) PdfError![]u8 {
             const ok = try decode2DRow(&br, &ref_row, &cur_row, cols);
             if (!ok) break;
         } else if (params.k == 0) {
-            if (params.end_of_line) _ = skipEol(&br);
+            if (params.end_of_line) {
+                _ = skipEol(&br);
+                if (params.end_of_block and skipEol(&br)) break;
+            } else if (params.end_of_block and skipEol(&br)) {
+                break;
+            }
             if (br.eof()) break;
             try decode1DRow(&br, &cur_row, cols);
         } else {
@@ -430,7 +479,7 @@ pub fn decode(src: []const u8, params: Params, out: []u8) PdfError![]u8 {
 
         if (params.encoded_byte_align) br.alignByte();
         packRow(&cur_row, cols, params.black_is_1, out[row_idx * stride .. (row_idx + 1) * stride]);
-        @memcpy(ref_row[0..cols], cur_row[0..cols]);
+        ref_row.copyFrom(&cur_row, cols);
         row_idx += 1;
     }
     return out[0 .. row_idx * stride];

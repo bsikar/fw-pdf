@@ -70,21 +70,20 @@ const JpegBitReader = struct {
 
     fn readBit(self: *JpegBitReader) PdfError!u1 {
         if (self.bit_cnt == 0) {
-            if (self.pos >= self.data.len) return 0;
-            var b = self.data[self.pos];
+            if (self.pos >= self.data.len) return PdfError.CorruptStream;
+            const b = self.data[self.pos];
             self.pos += 1;
             if (b == 0xFF) {
                 while (self.pos < self.data.len and self.data[self.pos] == 0xFF) {
                     self.pos += 1;
                 }
-                if (self.pos < self.data.len) {
-                    const next = self.data[self.pos];
-                    if (next == 0x00) {
-                        self.pos += 1;
-                    } else {
-                        self.pos -= 1;
-                        b = 0;
-                    }
+                if (self.pos >= self.data.len) return PdfError.CorruptStream;
+                const next = self.data[self.pos];
+                if (next == 0x00) {
+                    self.pos += 1;
+                } else {
+                    self.pos -= 1;
+                    return PdfError.CorruptStream;
                 }
             }
             self.bit_buf = @as(u32, b) << 24;
@@ -118,10 +117,12 @@ const JpegBitReader = struct {
     fn resetForRestart(self: *JpegBitReader) void {
         self.bit_buf = 0;
         self.bit_cnt = 0;
-        if (self.pos + 1 < self.data.len and self.data[self.pos] == 0xFF and
-            self.data[self.pos + 1] >= 0xD0 and self.data[self.pos + 1] <= 0xD7)
-        {
-            self.pos += 2;
+        var p = self.pos;
+        if (p < self.data.len and self.data[p] == 0xFF) {
+            while (p < self.data.len and self.data[p] == 0xFF) p += 1;
+            if (p < self.data.len and self.data[p] >= 0xD0 and self.data[p] <= 0xD7) {
+                self.pos = p + 1;
+            }
         }
     }
 };
@@ -133,6 +134,8 @@ const Decoder = struct {
     max_h: u8 = 1,
     max_v: u8 = 1,
     restart_interval: u16 = 0,
+    adobe_transform: ?u8 = null,
+    scan_order: [4]u8 = .{ 0, 1, 2, 3 },
     comps: [4]Component = @splat(.{}),
     q_tables: [4][64]u16 = @splat(@splat(16)),
     q_valid: [4]bool = @splat(false),
@@ -194,8 +197,13 @@ pub fn decodeBaseline(src: []const u8, out: []u8) PdfError!struct { info: ImageI
                 if (seg.len != 2) return PdfError.InvalidImage;
                 dec.restart_interval = std.mem.readInt(u16, seg[0..2], .big);
             },
+            0xEE => {
+                if (seg.len >= 12 and std.mem.eql(u8, seg[0..5], "Adobe")) {
+                    dec.adobe_transform = seg[11];
+                }
+            },
             0xC0 => try parseSof0(&dec, seg),
-            0xC2 => return PdfError.UnsupportedFilter,
+            0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF => return PdfError.UnsupportedFilter,
             0xDA => {
                 try parseSos(&dec, seg);
                 sos_pos = pos;
@@ -207,7 +215,8 @@ pub fn decodeBaseline(src: []const u8, out: []u8) PdfError!struct { info: ImageI
 
     const scan_start = sos_pos orelse return PdfError.InvalidImage;
     if (dec.width == 0 or dec.height == 0 or dec.num_comps == 0) return PdfError.InvalidImage;
-    const total = std.math.mul(usize, @as(usize, dec.width) * dec.height, dec.num_comps) catch
+    const pixels_cnt = std.math.mul(usize, dec.width, dec.height) catch return PdfError.BufferTooSmall;
+    const total = std.math.mul(usize, pixels_cnt, dec.num_comps) catch
         return PdfError.BufferTooSmall;
     if (out.len < total) return PdfError.BufferTooSmall;
 
@@ -279,20 +288,25 @@ fn parseSof0(dec: *Decoder, seg: []const u8) PdfError!void {
     dec.max_v = 1;
     for (0..dec.num_comps) |c| {
         const off = 6 + c * 3;
+        const cid = seg[off];
+        for (0..c) |prev| {
+            if (dec.comps[prev].id == cid) return PdfError.InvalidImage;
+        }
         const h = seg[off + 1] >> 4;
         const v = seg[off + 1] & 0x0F;
         const qt = seg[off + 2];
         if (h == 0 or h > 2 or v == 0 or v > 2 or qt >= 4) return PdfError.InvalidImage;
-        dec.comps[c] = .{ .id = seg[off], .h_samp = h, .v_samp = v, .qt_id = qt };
+        dec.comps[c] = .{ .id = cid, .h_samp = h, .v_samp = v, .qt_id = qt };
         dec.max_h = @max(dec.max_h, h);
         dec.max_v = @max(dec.max_v, v);
     }
 }
 
 fn parseSos(dec: *Decoder, seg: []const u8) PdfError!void {
-    if (seg.len < 1) return PdfError.InvalidImage;
+    if (seg.len < 1 or dec.num_comps == 0) return PdfError.InvalidImage;
     const ns = seg[0];
     if (ns != dec.num_comps or seg.len < 1 + @as(usize, ns) * 2 + 3) return PdfError.InvalidImage;
+    var seen: [4]bool = @splat(false);
     for (0..ns) |i| {
         const cid = seg[1 + i * 2];
         const td_ta = seg[2 + i * 2];
@@ -302,8 +316,11 @@ fn parseSos(dec: *Decoder, seg: []const u8) PdfError!void {
         var matched = false;
         for (0..dec.num_comps) |c| {
             if (dec.comps[c].id == cid) {
+                if (seen[c]) return PdfError.InvalidImage;
+                seen[c] = true;
                 dec.comps[c].dc_id = td;
                 dec.comps[c].ac_id = ta;
+                dec.scan_order[i] = @intCast(c);
                 matched = true;
                 break;
             }
@@ -399,7 +416,8 @@ fn decodeScan(dec: *Decoder, scan: []const u8, out: []u8) PdfError!void {
                 br.resetForRestart();
                 for (0..dec.num_comps) |c| dec.comps[c].dc_pred = 0;
             }
-            for (0..dec.num_comps) |c| {
+            for (0..dec.num_comps) |si| {
+                const c = dec.scan_order[si];
                 const count = @as(usize, dec.comps[c].h_samp) * dec.comps[c].v_samp;
                 for (0..count) |b| {
                     try decodeBlock(dec, c, &br, &blocks[c][b]);
@@ -439,15 +457,41 @@ fn emitMcu(
             if (dec.num_comps == 1) {
                 out[dst] = sampleComp(dec.comps[0], &blocks[0], lx, ly, dec.max_h, dec.max_v);
             } else if (dec.num_comps == 3) {
-                const y: f32 = @floatFromInt(sampleComp(dec.comps[0], &blocks[0], lx, ly, dec.max_h, dec.max_v));
-                const cb: f32 = @as(f32, @floatFromInt(sampleComp(dec.comps[1], &blocks[1], lx, ly, dec.max_h, dec.max_v))) - 128.0;
-                const cr: f32 = @as(f32, @floatFromInt(sampleComp(dec.comps[2], &blocks[2], lx, ly, dec.max_h, dec.max_v))) - 128.0;
-                out[dst] = types.clampByte(y + 1.402 * cr);
-                out[dst + 1] = types.clampByte(y - 0.344136 * cb - 0.714136 * cr);
-                out[dst + 2] = types.clampByte(y + 1.772 * cb);
+                const c0 = sampleComp(dec.comps[0], &blocks[0], lx, ly, dec.max_h, dec.max_v);
+                const c1 = sampleComp(dec.comps[1], &blocks[1], lx, ly, dec.max_h, dec.max_v);
+                const c2 = sampleComp(dec.comps[2], &blocks[2], lx, ly, dec.max_h, dec.max_v);
+                if (dec.adobe_transform == 0) {
+                    // Adobe APP14 transform=0: direct RGB.
+                    out[dst] = c0;
+                    out[dst + 1] = c1;
+                    out[dst + 2] = c2;
+                } else {
+                    const y: f32 = @floatFromInt(c0);
+                    const cb: f32 = @as(f32, @floatFromInt(c1)) - 128.0;
+                    const cr: f32 = @as(f32, @floatFromInt(c2)) - 128.0;
+                    out[dst] = types.clampByte(y + 1.402 * cr);
+                    out[dst + 1] = types.clampByte(y - 0.344136 * cb - 0.714136 * cr);
+                    out[dst + 2] = types.clampByte(y + 1.772 * cb);
+                }
             } else {
-                for (0..4) |c| {
-                    out[dst + c] = sampleComp(dec.comps[c], &blocks[c], lx, ly, dec.max_h, dec.max_v);
+                const c0 = sampleComp(dec.comps[0], &blocks[0], lx, ly, dec.max_h, dec.max_v);
+                const c1 = sampleComp(dec.comps[1], &blocks[1], lx, ly, dec.max_h, dec.max_v);
+                const c2 = sampleComp(dec.comps[2], &blocks[2], lx, ly, dec.max_h, dec.max_v);
+                const c3 = sampleComp(dec.comps[3], &blocks[3], lx, ly, dec.max_h, dec.max_v);
+                if (dec.adobe_transform == 2) {
+                    // Adobe APP14 transform=2: YCCK -> inverted CMYK.
+                    const y: f32 = @floatFromInt(c0);
+                    const cb: f32 = @as(f32, @floatFromInt(c1)) - 128.0;
+                    const cr: f32 = @as(f32, @floatFromInt(c2)) - 128.0;
+                    out[dst] = 255 - types.clampByte(y + 1.402 * cr);
+                    out[dst + 1] = 255 - types.clampByte(y - 0.344136 * cb - 0.714136 * cr);
+                    out[dst + 2] = 255 - types.clampByte(y + 1.772 * cb);
+                    out[dst + 3] = 255 - c3;
+                } else {
+                    out[dst] = c0;
+                    out[dst + 1] = c1;
+                    out[dst + 2] = c2;
+                    out[dst + 3] = c3;
                 }
             }
         }
