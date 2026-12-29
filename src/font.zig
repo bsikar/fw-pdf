@@ -441,18 +441,6 @@ pub const PdfFont = struct {
         if (try lexer.dictLookup(font_dict, "Encoding")) |ev| {
             try parseEncoding(doc, ev, &f, scratch);
         }
-        if (try lexer.dictLookup(font_dict, "ToUnicode")) |tuv| {
-            if (tuv.asRef()) |ref| {
-                const obj = doc.resolveObjNoDecrypt(ref, scratch) catch .null_val;
-                if (obj == .stream) {
-                    var cm_buf: [8192]u8 = undefined;
-                    if (doc.decodeStreamBytes(obj.stream, ref.num, ref.gen, &cm_buf, scratch)) |cm_bytes| {
-                        f.to_unicode = ToUnicodeCMap.parse(cm_bytes);
-                        f.has_to_unicode = true;
-                    } else |_| {}
-                }
-            }
-        }
         // CIDFont descendant metrics (/DescendantFonts -> /DW, /W)
         if (f.kind == .type0_cid) {
             f.default_width = 1000;
@@ -471,6 +459,32 @@ pub const PdfFont = struct {
                                 if (wres.asArray()) |warr| parseCidWidths(warr, &f);
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Decode /ToUnicode CMap last so reusing `scratch` cannot clobber `font_dict`
+        // if `font_dict` itself was resolved from a compressed ObjStm inside `scratch`.
+        if (try lexer.dictLookup(font_dict, "ToUnicode")) |tuv| {
+            if (tuv.asRef()) |ref| {
+                const obj = doc.resolveObjNoDecrypt(ref, scratch) catch .null_val;
+                if (obj == .stream) {
+                    const has_filter = (lexer.dictLookup(obj.stream.dict_bytes, "Filter") catch null) != null;
+                    const cm_opt: ?[]const u8 = if (doc.sec == null and !has_filter)
+                        obj.stream.raw_data
+                    else if (scratch.len >= 64) blk: {
+                        const half = scratch.len / 2;
+                        break :blk doc.decodeStreamBytes(
+                            obj.stream,
+                            ref.num,
+                            ref.gen,
+                            scratch[0..half],
+                            scratch[half..],
+                        ) catch null;
+                    } else null;
+                    if (cm_opt) |cm_bytes| {
+                        f.to_unicode = ToUnicodeCMap.parse(cm_bytes);
+                        f.has_to_unicode = true;
                     }
                 }
             }

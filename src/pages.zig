@@ -364,8 +364,20 @@ pub fn extractMetadata(doc: *const xref.Document, scratch: []u8) PdfError!Metada
                         if (mv.asRef()) |mref| {
                             if (doc.resolveObjNoDecrypt(mref, scratch)) |mobj| {
                                 if (mobj == .stream) {
-                                    var xmp_buf: [4096]u8 = undefined;
-                                    if (doc.decodeStreamBytes(mobj.stream, mref.num, mref.gen, &xmp_buf, scratch)) |xmp| {
+                                    const has_filter = (lexer.dictLookup(mobj.stream.dict_bytes, "Filter") catch null) != null;
+                                    const xmp_opt: ?[]const u8 = if (doc.sec == null and !has_filter)
+                                        mobj.stream.raw_data
+                                    else if (scratch.len >= 64) blk: {
+                                        const half = scratch.len / 2;
+                                        break :blk doc.decodeStreamBytes(
+                                            mobj.stream,
+                                            mref.num,
+                                            mref.gen,
+                                            scratch[0..half],
+                                            scratch[half..],
+                                        ) catch null;
+                                    } else null;
+                                    if (xmp_opt) |xmp| {
                                         if (meta.title.len == 0) {
                                             if (extractXmpTag(xmp, "dc:title")) |t| {
                                                 const n = @min(t.len, meta.title.data.len);
@@ -380,7 +392,7 @@ pub fn extractMetadata(doc: *const xref.Document, scratch: []u8) PdfError!Metada
                                                 meta.author.len = n;
                                             }
                                         }
-                                    } else |_| {}
+                                    }
                                 }
                             } else |_| {}
                         }

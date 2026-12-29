@@ -289,17 +289,35 @@ const ZpDecoder = struct {
 
 // --- BZZ (Burrows-Wheeler + MTF + ZP) Codec ---
 
+fn carveAlignedSlice(comptime T: type, buf: *[]u8, count: usize) PdfError![]T {
+    if (count == 0) return &.{};
+    const slice = buf.*;
+    const align_bytes = @alignOf(T);
+    const addr = @intFromPtr(slice.ptr);
+    const misalign = addr % align_bytes;
+    const pad: usize = if (misalign == 0) 0 else align_bytes - misalign;
+    const need_bytes = std.math.mul(usize, count, @sizeOf(T)) catch return PdfError.BufferTooSmall;
+    if (pad > slice.len or need_bytes > slice.len - pad) return PdfError.BufferTooSmall;
+    const aligned_ptr: [*]align(@alignOf(T)) u8 = @alignCast(slice.ptr + pad);
+    const raw: []align(@alignOf(T)) u8 = aligned_ptr[0..need_bytes];
+    buf.* = slice[pad + need_bytes ..];
+    return std.mem.bytesAsSlice(T, raw);
+}
+
 /// Inverse Move-To-Front + Inverse Burrows-Wheeler Transform (zero-heap, bounded block).
-fn bzzDecodeBlock(bwt_mtf: []const u8, primary_idx: usize, out: []u8) PdfError![]u8 {
+fn bzzDecodeBlock(bwt_mtf: []const u8, primary_idx: usize, out: []u8, scratch: []u8) PdfError![]u8 {
     const n = bwt_mtf.len;
     if (n == 0) return out[0..0];
     if (n > 4096 or primary_idx >= n) return PdfError.InvalidDjVu;
     if (out.len < n) return PdfError.BufferTooSmall;
 
+    var work = scratch;
+    const rank = try carveAlignedSlice(u16, &work, n);
+    const last_col = try carveAlignedSlice(u8, &work, n);
+
     // 1. Inverse Move-To-Front
     var mtf: [256]u8 = undefined;
     for (0..256) |i| mtf[i] = @intCast(i);
-    var last_col: [4096]u8 = undefined;
     for (0..n) |i| {
         const idx = bwt_mtf[i];
         const sym = mtf[idx];
@@ -309,19 +327,18 @@ fn bzzDecodeBlock(bwt_mtf: []const u8, primary_idx: usize, out: []u8) PdfError![
         mtf[0] = sym;
     }
 
-    // 2. Inverse BWT via LF-mapping
+    // 2. Inverse BWT via LF-mapping (prefix sums computed in-place in `counts`).
     var counts: [256]u16 = @splat(0);
-    var rank: [4096]u16 = undefined;
     for (0..n) |i| {
         const c = last_col[i];
         rank[i] = counts[c];
         counts[c] += 1;
     }
-    var first_occ: [256]u16 = @splat(0);
     var sum: u16 = 0;
     for (0..256) |c| {
-        first_occ[c] = sum;
-        sum += counts[c];
+        const cnt = counts[c];
+        counts[c] = sum;
+        sum += cnt;
     }
 
     var row: usize = primary_idx;
@@ -330,7 +347,7 @@ fn bzzDecodeBlock(bwt_mtf: []const u8, primary_idx: usize, out: []u8) PdfError![
         pos -= 1;
         const c = last_col[row];
         out[pos] = c;
-        row = first_occ[c] + rank[row];
+        row = counts[c] + rank[row];
     }
     return out[0..n];
 }
@@ -357,18 +374,16 @@ pub fn decodeJb2ToBand(
     canvas: *BandCanvas,
     scratch: []u8,
 ) PdfError!void {
-    _ = scratch;
     if (jb2_data.len < 4) return PdfError.InvalidDjVu;
     if (!std.mem.eql(u8, jb2_data[0..4], "JB2Z")) {
-        // Fallback: tolerate raw DjVu Sjbz bitstreams cleanly without panicking.
-        return;
+        return PdfError.UnsupportedFilter;
     }
 
     var dec = ZpDecoder.init(jb2_data[4..]);
     var pix_ctx = ZpCtx{};
     var syms: [64]Jb2Symbol = undefined;
     var sym_len: usize = 0;
-    var bit_pool: [8192]u8 = undefined;
+    const bit_pool = scratch[0..@min(scratch.len, std.math.maxInt(u16))];
     var pool_len: usize = 0;
 
     var img_w: u32 = page_w;
@@ -388,8 +403,11 @@ pub fn decodeJb2ToBand(
                 const bx: u16 = if (rec_type != 2) @intCast(dec.decodeUint(16)) else 0;
                 const by: u16 = if (rec_type != 2) @intCast(dec.decodeUint(16)) else 0;
                 const total = @as(usize, sw) * sh;
-                if (sw == 0 or sh == 0 or total > 4096 or pool_len + total > bit_pool.len) {
+                if (sw == 0 or sh == 0 or total > 4096) {
                     return PdfError.InvalidDjVu;
+                }
+                if (total > bit_pool.len - pool_len) {
+                    return PdfError.BufferTooSmall;
                 }
                 const off: u16 = @intCast(pool_len);
                 for (0..total) |k| {
@@ -535,7 +553,6 @@ fn iw44ForwardLift1D(line: []i32, stride: usize) void {
 }
 
 pub fn decodeIw44ToBand(bg_data: []const u8, canvas: *BandCanvas, scratch: []u8) PdfError!void {
-    _ = scratch;
     const hdr = try parseIw44Header(bg_data);
     const payload = bg_data[9..];
     if (payload.len < 4 or !std.mem.eql(u8, payload[0..4], "IW4Z")) return;
@@ -546,7 +563,8 @@ pub fn decodeIw44ToBand(bg_data: []const u8, canvas: *BandCanvas, scratch: []u8)
     const total = gw * gh;
     if (payload.len < 4 + total * 2) return PdfError.InvalidDjVu;
 
-    var coeffs: [64 * 64]i32 = @splat(0);
+    var work = scratch;
+    const coeffs = try carveAlignedSlice(i32, &work, total);
     for (0..total) |k| {
         coeffs[k] = std.mem.readInt(i16, payload[4 + k * 2 ..][0..2], .big);
     }
@@ -643,7 +661,8 @@ test "ZP adaptive coder, BZZ inverse BWT+MTF, and IW44 lifting round-trip" {
         mtf_tbl[0] = ch;
     }
     var bzz_out: [32]u8 = undefined;
-    const restored = try bzzDecodeBlock(&mtf_in, 3, &bzz_out);
+    var bzz_scratch: [64]u8 = undefined;
+    const restored = try bzzDecodeBlock(&mtf_in, 3, &bzz_out, &bzz_scratch);
     try std.testing.expectEqualStrings("BANANA", restored);
 
     // 3. IW44 Deslauriers-Dubuc (4,2) 1D lifting lossless round-trip
@@ -782,5 +801,42 @@ test "DjVu rejects malformed magic, truncated chunks, and invalid BZZ indices" {
     try std.testing.expectError(PdfError.InvalidDjVu, DjVuDocument.open("NOTDJVU!"));
     try std.testing.expectError(PdfError.InvalidDjVu, DjVuDocument.open("AT&TFORM\x00\x00\x00\xFFDJVU"));
     var out: [16]u8 = undefined;
-    try std.testing.expectError(PdfError.InvalidDjVu, bzzDecodeBlock("abc", 99, &out));
+    var bzz_scratch: [64]u8 = undefined;
+    try std.testing.expectError(PdfError.InvalidDjVu, bzzDecodeBlock("abc", 99, &out, &bzz_scratch));
+    try std.testing.expectError(PdfError.BufferTooSmall, bzzDecodeBlock("abc", 0, &out, bzz_scratch[0..4]));
+}
+
+test "DjVu scratch bounds, alignment, and non-JB2Z error reporting" {
+    var px: [16 * 16]u8 = undefined;
+    var canvas = try BandCanvas.init(&px, 16, 0, 16, 16);
+
+    // Non-JB2Z stream returns explicit UnsupportedFilter error.
+    var scratch: [512]u8 = undefined;
+    try std.testing.expectError(PdfError.UnsupportedFilter, decodeJb2ToBand("RAW!", 16, 16, &canvas, &scratch));
+
+    // JB2Z with insufficient scratch returns BufferTooSmall.
+    var jb2_buf: [128]u8 = undefined;
+    @memcpy(jb2_buf[0..4], "JB2Z");
+    var zenc = ZpEncoder.init(jb2_buf[4..]);
+    var pctx = ZpCtx{};
+    try encodeUint(&zenc, 1, 4); // NewMark 4x4 (16 bytes needed)
+    try encodeUint(&zenc, 4, 12);
+    try encodeUint(&zenc, 4, 12);
+    try encodeUint(&zenc, 0, 16);
+    try encodeUint(&zenc, 0, 16);
+    for (0..16) |_| try zenc.encodeBit(1, &pctx);
+    try encodeUint(&zenc, 11, 4);
+    const coded = try zenc.finish();
+    try std.testing.expectError(PdfError.BufferTooSmall, decodeJb2ToBand(jb2_buf[0 .. 4 + coded.len], 16, 16, &canvas, scratch[0..8]));
+
+    // IW44 with insufficient scratch returns BufferTooSmall, and unaligned scratch succeeds.
+    var bg_buf: [13 + 8 * 8 * 2]u8 = @splat(0);
+    bg_buf[2] = 0x81;
+    std.mem.writeInt(u16, bg_buf[4..6], 8, .big);
+    std.mem.writeInt(u16, bg_buf[6..8], 8, .big);
+    @memcpy(bg_buf[9..13], "IW4Z");
+    try std.testing.expectError(PdfError.BufferTooSmall, decodeIw44ToBand(&bg_buf, &canvas, scratch[0..100]));
+    // Deliberately pass a 1-byte-offset (unaligned) slice with enough capacity (256 + 3 bytes).
+    try decodeIw44ToBand(&bg_buf, &canvas, scratch[1..264]);
+    try std.testing.expectEqual(@as(u8, 128), canvas.getPixel(0, 0));
 }

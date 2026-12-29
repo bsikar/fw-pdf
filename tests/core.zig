@@ -447,6 +447,227 @@ test "hashR6 clamps passwords over 127 bytes without overflowing k1_buf" {
     try testing.expectEqualSlices(u8, &h_clamped, &h_long);
 }
 
+test "hashR6 matches ISO 32000-2 Algorithm 2.B known-answer vectors" {
+    const Case = struct {
+        pw: []const u8,
+        salt: [8]u8,
+        ukey: []const u8,
+        expected: [32]u8,
+    };
+    const ukey_17 = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const max_pw: [127]u8 = @splat('A');
+    const max_uk: [48]u8 = @splat(0x42);
+    const cases = [_]Case{
+        .{
+            .pw = "",
+            .salt = .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+            .ukey = &.{},
+            .expected = .{
+                0x8d, 0x1e, 0xfb, 0x4f, 0x1b, 0xdb, 0xb6, 0x51,
+                0x34, 0x17, 0x04, 0xc2, 0x13, 0x9d, 0xe4, 0xf6,
+                0xbe, 0x05, 0xd6, 0xd4, 0x60, 0x9a, 0xf5, 0x69,
+                0x16, 0xb2, 0x16, 0x46, 0xed, 0x74, 0x82, 0x5c,
+            },
+        },
+        .{
+            .pw = "userpass",
+            .salt = .{ 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80 },
+            .ukey = &.{},
+            .expected = .{
+                0x46, 0xf5, 0x8c, 0x92, 0x4d, 0x6f, 0x8e, 0xb5,
+                0x25, 0x25, 0xdc, 0x8d, 0xa4, 0xf5, 0x1a, 0x83,
+                0x46, 0x0d, 0x86, 0xfd, 0xdd, 0x9c, 0x60, 0xab,
+                0xc9, 0x17, 0xdc, 0x5f, 0xfd, 0x95, 0xe6, 0x63,
+            },
+        },
+        .{
+            .pw = "abc",
+            .salt = @splat(0xAA),
+            .ukey = &ukey_17,
+            .expected = .{
+                0xb5, 0x6e, 0x3d, 0xc3, 0x7a, 0x4c, 0xe8, 0xc6,
+                0x6d, 0x72, 0xd7, 0x60, 0x45, 0x42, 0x15, 0x12,
+                0xb8, 0xc4, 0x02, 0x52, 0x3a, 0xf2, 0x74, 0xd0,
+                0x0a, 0x69, 0x8e, 0x93, 0x97, 0xcd, 0x06, 0x9e,
+            },
+        },
+        .{
+            .pw = &max_pw,
+            .salt = .{ 1, 2, 3, 4, 5, 6, 7, 8 },
+            .ukey = &max_uk,
+            .expected = .{
+                0xff, 0xdf, 0x48, 0x77, 0xce, 0x15, 0xd3, 0x03,
+                0x22, 0x51, 0x7b, 0x4a, 0x6f, 0x0d, 0xbd, 0x02,
+                0x97, 0x66, 0xc2, 0xb6, 0xa9, 0xb4, 0x6e, 0xaf,
+                0x14, 0xd3, 0x3f, 0x54, 0xc9, 0xf3, 0x3e, 0x7e,
+            },
+        },
+    };
+    for (cases) |c| {
+        const got = pdf.security.hashR6(c.pw, &c.salt, c.ukey);
+        try testing.expectEqualSlices(u8, &c.expected, &got);
+    }
+}
+
+test "Document.authenticate validates password for R4 AES-128, R6 AES-256, and unencrypted PDFs" {
+    // 1. V=4 / R=4 AES-128 password-protected PDF
+    {
+        const file_id = "AUTHID1234567890";
+        const o_val: [32]u8 = @splat(0x55);
+        const p_val: i32 = -4;
+        var key16: [16]u8 = undefined;
+        pdf.security.deriveFileKeyR2to4("secret-r4", &o_val, p_val, file_id, 4, 16, true, &key16);
+        var md5 = std.crypto.hash.Md5.init(.{});
+        md5.update(&pdf.security.pdf_padding);
+        md5.update(file_id);
+        var u_val: [32]u8 = @splat(0);
+        md5.final(u_val[0..16]);
+        for (0..20) |round| {
+            var rk: [16]u8 = undefined;
+            for (0..16) |i| rk[i] = key16[i] ^ @as(u8, @intCast(round));
+            var next: [16]u8 = undefined;
+            pdf.security.rc4Apply(&rk, u_val[0..16], &next);
+            @memcpy(u_val[0..16], &next);
+        }
+
+        const plain_stream = "BT /F1 12 Tf 10 50 Td (R4 Unlocked) Tj ET";
+        var obj_key: [16]u8 = undefined;
+        _ = pdf.security.deriveObjectKey(&key16, 4, 0, true, &obj_key);
+        var enc_buf: [128]u8 = undefined;
+        const enc_stream = try pdf.security.aes128CbcEncryptPkcs7(obj_key, @splat(0x22), plain_stream, &enc_buf);
+
+        var o_hex: [64]u8 = undefined;
+        var u_hex: [64]u8 = undefined;
+        var id_hex: [32]u8 = undefined;
+        var pdf_buf: [4096]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "1.7");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>");
+        try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+        try b.addStreamObject(4, "", enc_stream);
+        var enc_dict: [512]u8 = undefined;
+        const ed = try std.fmt.bufPrint(
+            &enc_dict,
+            "<< /Filter /Standard /V 4 /R 4 /Length 128 /P -4 /O <{s}> /U <{s}> /CF << /StdCF << /CFM /AESV2 >> >> /StmF /StdCF /StrF /StdCF >>",
+            .{ try builder.hexEncode(&o_val, &o_hex), try builder.hexEncode(&u_val, &u_hex) },
+        );
+        try b.addObject(5, ed);
+        var tr_extra: [128]u8 = undefined;
+        const te = try std.fmt.bufPrint(
+            &tr_extra,
+            "/Encrypt 5 0 R /ID [<{s}> <{s}>]",
+            .{ try builder.hexEncode(file_id, &id_hex), try builder.hexEncode(file_id, &id_hex) },
+        );
+        _ = try b.finishClassicXref(1, te);
+
+        var entries: [32]pdf.XrefEntry = undefined;
+        var scratch: [4096]u8 = undefined;
+        var content_buf: [1024]u8 = undefined;
+        var text_out: [128]u8 = undefined;
+        var doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+        try testing.expect(doc.isEncrypted());
+        try testing.expect(!doc.isAuthenticated());
+
+        const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+        try testing.expectError(pdf.PdfError.InvalidPassword, pdf.extractReflowText(&doc, pg, &text_out, &content_buf, &scratch));
+        try testing.expectError(pdf.PdfError.InvalidPassword, doc.authenticate("wrong-pw"));
+        try testing.expect(!doc.isAuthenticated());
+
+        try doc.authenticate("secret-r4");
+        try testing.expect(doc.isAuthenticated());
+        const extracted = try pdf.extractReflowText(&doc, pg, &text_out, &content_buf, &scratch);
+        try testing.expectEqualStrings("R4 Unlocked", extracted);
+    }
+
+    // 2. V=5 / R=6 AES-256 password-protected PDF
+    {
+        const file_key32: [32]u8 = @splat(0x7B);
+        const val_salt = [8]u8{ 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8 };
+        const key_salt = [8]u8{ 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8 };
+        const u_hash = pdf.security.hashR6("secret-r6", &val_salt, &.{});
+        const key_hash = pdf.security.hashR6("secret-r6", &key_salt, &.{});
+        var u_buf48: [48]u8 = undefined;
+        @memcpy(u_buf48[0..32], &u_hash);
+        @memcpy(u_buf48[32..40], &val_salt);
+        @memcpy(u_buf48[40..48], &key_salt);
+        var ue32: [32]u8 = undefined;
+        _ = try pdf.security.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue32);
+
+        const plain_stream = "BT /F1 12 Tf 10 50 Td (R6 Unlocked) Tj ET";
+        var enc_buf: [128]u8 = undefined;
+        const enc_stream = try pdf.security.aes256CbcEncryptPkcs7(file_key32, @splat(0x33), plain_stream, &enc_buf);
+
+        const o_val: [48]u8 = @splat(0x66);
+        var o_hex: [96]u8 = undefined;
+        var u_hex: [96]u8 = undefined;
+        var ue_hex: [64]u8 = undefined;
+        var pdf_buf: [4096]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "2.0");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>");
+        try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+        try b.addStreamObject(4, "", enc_stream);
+        var enc_dict: [512]u8 = undefined;
+        const ed = try std.fmt.bufPrint(
+            &enc_dict,
+            "<< /Filter /Standard /V 5 /R 6 /Length 256 /P -4 /O <{s}> /U <{s}> /UE <{s}> /CF << /StdCF << /CFM /AESV3 >> >> /StmF /StdCF /StrF /StdCF >>",
+            .{
+                try builder.hexEncode(&o_val, &o_hex),
+                try builder.hexEncode(&u_buf48, &u_hex),
+                try builder.hexEncode(&ue32, &ue_hex),
+            },
+        );
+        try b.addObject(5, ed);
+        _ = try b.finishClassicXref(1, "/Encrypt 5 0 R");
+
+        var entries: [32]pdf.XrefEntry = undefined;
+        var scratch: [4096]u8 = undefined;
+        var content_buf: [1024]u8 = undefined;
+        var text_out: [128]u8 = undefined;
+        var doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+        try testing.expect(doc.isEncrypted());
+        try testing.expect(!doc.isAuthenticated());
+        try testing.expectError(pdf.PdfError.InvalidPassword, doc.authenticate("nope"));
+
+        try doc.authenticate("secret-r6");
+        try testing.expect(doc.isAuthenticated());
+        const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+        const extracted = try pdf.extractReflowText(&doc, pg, &text_out, &content_buf, &scratch);
+        try testing.expectEqualStrings("R6 Unlocked", extracted);
+    }
+
+    // 3. Unencrypted PDF treats authenticate as a no-op
+    {
+        var pdf_buf: [2048]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "1.7");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        _ = try b.finishClassicXref(1, "");
+        var entries: [16]pdf.XrefEntry = undefined;
+        var scratch: [1024]u8 = undefined;
+        var doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+        try testing.expect(!doc.isEncrypted());
+        try testing.expect(doc.isAuthenticated());
+        try doc.authenticate("anything");
+    }
+}
+
+test "decodeLzwWithScratch reuses caller scratch and enforces minimum size" {
+    const lzw_in = [_]u8{ 0x80, 0x10, 0x48, 0x50, 0x28, 0x08 };
+    var out: [32]u8 = undefined;
+    var tiny: [64]u8 = undefined;
+    try testing.expectError(pdf.PdfError.BufferTooSmall, pdf.filters.decodeLzwWithScratch(&lzw_in, true, &out, &tiny));
+
+    var scratch: [pdf.filters.lzw_scratch_min + 128]u8 = undefined;
+    // Deliberately pass a 1-byte-offset (unaligned) scratch slice.
+    const dec = try pdf.filters.decodeLzwWithScratch(&lzw_in, true, &out, scratch[1..]);
+    try testing.expectEqualStrings("ABAB", dec);
+
+    // decodeSingleFilter takes the zero-stack LZW scratch path when scratch is large enough.
+    const dec2 = try pdf.filters.decodeSingleFilter("LZWDecode", &lzw_in, null, &out, &scratch);
+    try testing.expectEqualStrings("ABAB", dec2);
+}
+
 test "large dense xref table loads and resolves with incremental updates" {
     const alloc = testing.allocator;
     const base_count: u32 = 4096;
