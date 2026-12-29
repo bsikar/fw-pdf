@@ -19,6 +19,34 @@ const fw_pdf = b.dependency("fw_pdf", .{}).module("fw_pdf");
 exe.root_module.addImport("fw_pdf", fw_pdf);
 ```
 
+Render a PDF page in bounded-RAM grayscale bands (zero heap allocation):
+
+```zig
+const pdf = @import("fw_pdf");
+
+pub fn renderFirstPage(pdf_bytes: []const u8) pdf.PdfError!void {
+    var entries: pdf.DefaultXrefStorage = undefined;
+    var content_buf: [16 * 1024]u8 = undefined;
+    var scratch: [16 * 1024]u8 = undefined;
+
+    const doc = try pdf.Document.open(pdf_bytes, &entries, &scratch);
+    const page = try pdf.pages.getPage(&doc, 0, &scratch);
+
+    const width: u32 = 480;
+    const page_h: u32 = 640;
+    const band_h: u32 = 32;
+    var band_px: [width * band_h]u8 = undefined;
+
+    var band_y: u32 = 0;
+    while (band_y < page_h) : (band_y += band_h) {
+        const h = @min(band_h, page_h - band_y);
+        var canvas = try pdf.BandCanvas.init(&band_px, width, band_y, h, page_h);
+        try pdf.renderPageBand(&doc, page, &canvas, &content_buf, &scratch);
+        // Flush `canvas.pixels` (width * h 8-bit grayscale bytes, 0 = black, 255 = white).
+    }
+}
+```
+
 ## Modules
 
 - `src/types.zig` -- Shared errors, affine `Matrix`, `Rect`, `Color`, `BandCanvas`, fixed buffers.
