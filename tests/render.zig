@@ -1072,10 +1072,10 @@ test "DjVu openWithPages lifts 64-page cap and Type1CffInfo parses FontBBox/Font
     @memcpy(djvm[12..16], "DJVM");
     var pos: usize = 16;
     const page_chunk = [_]u8{
-        'F', 'O', 'R', 'M', 0, 0, 0, 22,
-        'D', 'J', 'V', 'U',
-        'I', 'N', 'F', 'O', 0, 0, 0, 10,
-        0, 16, 0, 16, 24, 0, 0x2C, 0x01, 22, 1,
+        'F', 'O', 'R',  'M',  0,   0,   0,   22,
+        'D', 'J', 'V',  'U',  'I', 'N', 'F', 'O',
+        0,   0,   0,    10,   0,   16,  0,   16,
+        24,  0,   0x2C, 0x01, 22,  1,
     };
     for (0..70) |_| {
         @memcpy(djvm[pos .. pos + page_chunk.len], &page_chunk);
