@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Brighton Sikarskie
 .{
     .name = .fw_pdf,
-    .version = "0.1.1",
+    .version = "0.1.2",
     .fingerprint = 0x46426c5136c5cb35,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
