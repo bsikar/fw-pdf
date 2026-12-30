@@ -16,7 +16,7 @@ const Rect = types.Rect;
 const Color = types.Color;
 
 pub const max_gstack: usize = 32;
-pub const max_path_ops: usize = 256;
+pub const max_path_ops: usize = 512;
 pub const max_operands: usize = 32;
 
 pub const PathOpKind = enum { move_to, line_to, curve_to, close };
@@ -128,9 +128,8 @@ pub const GraphicsState = struct {
     fill_color: Color = Color.black,
     stroke_color: Color = Color.black,
     line_width: f32 = 1.0,
-    line_cap: u8 = 0,
-    line_join: u8 = 0,
-    miter_limit: f32 = 10.0,
+    dash_array: [8]f32 = @splat(0.0),
+    dash_len: u8 = 0,
     dash_phase: f32 = 0.0,
     clip_rect: Rect = .{ .x0 = -1e6, .y0 = -1e6, .x1 = 1e6, .y1 = 1e6 },
     font_name: types.FixedBuf(32) = .{},
@@ -148,6 +147,10 @@ pub const RenderSink = struct {
     onFillPath: ?*const fn (ctx: *anyopaque, state: *const GraphicsState, path: *const Path, even_odd: bool) void = null,
     onStrokePath: ?*const fn (ctx: *anyopaque, state: *const GraphicsState, path: *const Path) void = null,
     onTextRun: ?*const fn (ctx: *anyopaque, state: *const GraphicsState, tm: Matrix, raw: []const u8) f32 = null,
+    /// Optional hook queried at streaming 512-byte chunk boundaries; returns true
+    /// when the final byte of `chunk` is an incomplete lead byte of a multi-byte
+    /// character code and should be carried into the next chunk.
+    onTextTrailingIncomplete: ?*const fn (ctx: *anyopaque, state: *const GraphicsState, chunk: []const u8) bool = null,
     onXObject: ?*const fn (ctx: *anyopaque, state: *const GraphicsState, name: []const u8) void = null,
     onInlineImage: ?*const fn (ctx: *anyopaque, state: *const GraphicsState, dict: []const u8, data: []const u8) void = null,
 };
@@ -155,6 +158,7 @@ pub const RenderSink = struct {
 pub const Interpreter = struct {
     gstack: [max_gstack]GraphicsState = undefined,
     gtop: usize = 0,
+    gstack_floor: usize = 0,
     gstack_overflow: u32 = 0,
     path: Path = .{},
     pending_clip: bool = false,
@@ -163,11 +167,28 @@ pub const Interpreter = struct {
     text_line_matrix: Matrix = Matrix.identity,
     operands: [max_operands]lexer.Value = undefined,
     op_len: usize = 0,
+    cancel_fn: ?*const fn (?*anyopaque) bool = null,
+    cancel_ctx: ?*anyopaque = null,
 
     pub fn init(initial_ctm: Matrix) Interpreter {
         var interp = Interpreter{};
         interp.gstack[0] = .{ .ctm = initial_ctm };
         return interp;
+    }
+
+    pub fn reset(self: *Interpreter, initial_ctm: Matrix) void {
+        self.gtop = 0;
+        self.gstack_floor = 0;
+        self.gstack_overflow = 0;
+        self.gstack[0] = .{ .ctm = initial_ctm };
+        self.path.clear();
+        self.pending_clip = false;
+        self.in_text = false;
+        self.text_matrix = Matrix.identity;
+        self.text_line_matrix = Matrix.identity;
+        self.op_len = 0;
+        self.cancel_fn = null;
+        self.cancel_ctx = null;
     }
 
     pub fn state(self: *Interpreter) *GraphicsState {
@@ -181,8 +202,15 @@ pub const Interpreter = struct {
 
     pub fn executeWithBudget(self: *Interpreter, stream: []const u8, sink: RenderSink, ops_budget: *usize) PdfError!void {
         var lex = lexer.Lexer.init(stream);
+        var check_counter: u32 = 0;
         while (ops_budget.* > 0) {
             ops_budget.* -= 1;
+            check_counter +%= 1;
+            if ((check_counter & 0xFF) == 0) {
+                if (self.cancel_fn) |cf| {
+                    if (cf(self.cancel_ctx)) return PdfError.Cancelled;
+                }
+            }
             lex.skipWhitespaceAndComments();
             if (lex.pos >= lex.data.len) break;
 
@@ -197,7 +225,7 @@ pub const Interpreter = struct {
                     } else if (std.mem.eql(u8, kw, "null")) {
                         self.pushOp(.null_val);
                     } else {
-                        self.dispatchOperator(kw, sink);
+                        self.dispatchOperator(kw, sink, ops_budget);
                         self.op_len = 0;
                     }
                 },
@@ -225,7 +253,7 @@ pub const Interpreter = struct {
         return self.operands[idx].asF32() orelse 0;
     }
 
-    fn dispatchOperator(self: *Interpreter, op: []const u8, sink: RenderSink) void {
+    fn dispatchOperator(self: *Interpreter, op: []const u8, sink: RenderSink, ops_budget: *usize) void {
         const st = self.state();
 
         // Graphics state stack & CTM
@@ -239,7 +267,7 @@ pub const Interpreter = struct {
         } else if (std.mem.eql(u8, op, "Q")) {
             if (self.gstack_overflow > 0) {
                 self.gstack_overflow -= 1;
-            } else if (self.gtop > 0) {
+            } else if (self.gtop > self.gstack_floor) {
                 self.gtop -= 1;
             }
         } else if (std.mem.eql(u8, op, "cm") and self.op_len >= 6) {
@@ -254,13 +282,22 @@ pub const Interpreter = struct {
             const next = m.multiply(st.ctm);
             if (next.isFinite()) st.ctm = next;
         } else if (std.mem.eql(u8, op, "w") and self.op_len >= 1) {
-            st.line_width = @max(0.0, self.numAt(0));
-        } else if (std.mem.eql(u8, op, "J") and self.op_len >= 1) {
-            st.line_cap = @intCast(std.math.clamp(self.operands[0].asInt() orelse 0, 0, 2));
-        } else if (std.mem.eql(u8, op, "j") and self.op_len >= 1) {
-            st.line_join = @intCast(std.math.clamp(self.operands[0].asInt() orelse 0, 0, 2));
-        } else if (std.mem.eql(u8, op, "M") and self.op_len >= 1) {
-            st.miter_limit = @max(1.0, self.numAt(0));
+            const lw = self.numAt(0);
+            if (std.math.isFinite(lw)) st.line_width = @max(0.0, lw);
+        } else if (std.mem.eql(u8, op, "d") and self.op_len >= 2) {
+            st.dash_len = 0;
+            const phase = self.numAt(1);
+            st.dash_phase = if (std.math.isFinite(phase)) @max(0.0, phase) else 0.0;
+            if (self.operands[0].asArray()) |arr| {
+                var it = lexer.ArrayIter.init(arr);
+                while (it.next() catch null) |elem| {
+                    if (st.dash_len >= st.dash_array.len) break;
+                    const v = elem.asF32() orelse continue;
+                    if (!std.math.isFinite(v) or v < 0.0) continue;
+                    st.dash_array[st.dash_len] = v;
+                    st.dash_len += 1;
+                }
+            }
         }
         // Color operators
         else if (std.mem.eql(u8, op, "g") and self.op_len >= 1) {
@@ -393,18 +430,26 @@ pub const Interpreter = struct {
             if (self.operands[0].asString()) |sv| self.emitTextString(sv, sink);
         } else if (std.mem.eql(u8, op, "'") and self.op_len >= 1) {
             const t = Matrix.translate(0, -st.leading);
-            self.text_line_matrix = t.multiply(self.text_line_matrix);
-            self.text_matrix = self.text_line_matrix;
+            const next = t.multiply(self.text_line_matrix);
+            if (next.isFinite()) {
+                self.text_line_matrix = next;
+                self.text_matrix = next;
+            }
             if (self.operands[0].asString()) |sv| self.emitTextString(sv, sink);
         } else if (std.mem.eql(u8, op, "\"") and self.op_len >= 3) {
-            st.word_space = self.numAt(0);
-            st.char_space = self.numAt(1);
+            const aw = self.numAt(0);
+            const ac = self.numAt(1);
+            if (std.math.isFinite(aw)) st.word_space = aw;
+            if (std.math.isFinite(ac)) st.char_space = ac;
             const t = Matrix.translate(0, -st.leading);
-            self.text_line_matrix = t.multiply(self.text_line_matrix);
-            self.text_matrix = self.text_line_matrix;
+            const next = t.multiply(self.text_line_matrix);
+            if (next.isFinite()) {
+                self.text_line_matrix = next;
+                self.text_matrix = next;
+            }
             if (self.operands[2].asString()) |sv| self.emitTextString(sv, sink);
         } else if (std.mem.eql(u8, op, "TJ") and self.op_len >= 1) {
-            if (self.operands[0].asArray()) |arr| self.emitTextArray(arr, sink);
+            if (self.operands[0].asArray()) |arr| self.emitTextArray(arr, sink, ops_budget);
         } else if (std.mem.eql(u8, op, "Do") and self.op_len >= 1) {
             if (self.operands[0].asName()) |n| {
                 if (sink.onXObject) |cb| cb(sink.ctx, st, n);
@@ -449,6 +494,23 @@ pub const Interpreter = struct {
         }
     }
 
+    fn flushTextChunkWithCarry(self: *Interpreter, buf: *[512]u8, w: *usize, sink: RenderSink) void {
+        if (w.* == 0) return;
+        if (w.* > 1) {
+            if (sink.onTextTrailingIncomplete) |check| {
+                if (check(sink.ctx, self.state(), buf[0..w.*])) {
+                    const carry = buf[w.* - 1];
+                    self.emitTextChunk(buf[0 .. w.* - 1], sink);
+                    buf[0] = carry;
+                    w.* = 1;
+                    return;
+                }
+            }
+        }
+        self.emitTextChunk(buf[0..w.*], sink);
+        w.* = 0;
+    }
+
     fn emitTextString(self: *Interpreter, sv: lexer.StringVal, sink: RenderSink) void {
         var buf: [512]u8 = undefined;
         if (sv.decode(&buf)) |decoded| {
@@ -457,8 +519,8 @@ pub const Interpreter = struct {
         } else |err| {
             if (err != PdfError.BufferTooSmall) return;
         }
-        // Stream-decode arbitrarily long text strings in even-sized 512B chunks so
-        // 2-byte CID/UTF-16 character codes never split across chunk boundaries.
+        // Stream-decode arbitrarily long text strings in bounded 512B chunks while
+        // carrying any trailing incomplete lead byte of a mixed 1/2-byte codespace.
         switch (sv.kind) {
             .hex => {
                 var w: usize = 0;
@@ -471,14 +533,14 @@ pub const Interpreter = struct {
                         w += 1;
                         hi_nib = null;
                         if (w == buf.len) {
-                            self.emitTextChunk(buf[0..w], sink);
-                            w = 0;
+                            self.flushTextChunkWithCarry(&buf, &w, sink);
                         }
                     } else {
                         hi_nib = nib;
                     }
                 }
                 if (hi_nib) |hi| {
+                    if (w == buf.len) self.flushTextChunkWithCarry(&buf, &w, sink);
                     buf[w] = @as(u8, hi) << 4;
                     w += 1;
                 }
@@ -549,8 +611,7 @@ pub const Interpreter = struct {
                         buf[w] = b;
                         w += 1;
                         if (w == buf.len) {
-                            self.emitTextChunk(buf[0..w], sink);
-                            w = 0;
+                            self.flushTextChunkWithCarry(&buf, &w, sink);
                         }
                     }
                 }
@@ -559,10 +620,12 @@ pub const Interpreter = struct {
         }
     }
 
-    fn emitTextArray(self: *Interpreter, arr_bytes: []const u8, sink: RenderSink) void {
+    fn emitTextArray(self: *Interpreter, arr_bytes: []const u8, sink: RenderSink, ops_budget: *usize) void {
         var it = lexer.ArrayIter.init(arr_bytes);
         const st = self.state();
         while (it.next() catch null) |elem| {
+            if (ops_budget.* == 0) break;
+            ops_budget.* -= 1;
             if (elem.asString()) |sv| {
                 self.emitTextString(sv, sink);
             } else if (elem.asF32()) |adj| {

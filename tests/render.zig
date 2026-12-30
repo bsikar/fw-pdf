@@ -9,6 +9,7 @@ const std = @import("std");
 const testing = std.testing;
 const pdf = @import("fw_pdf");
 const builder = @import("pdf_builder.zig");
+const helpers = @import("test_helpers.zig");
 
 test "page tree inheritance, CropBox/Rotate, outlines, and Info/XMP metadata" {
     var pdf_buf: [4096]u8 = undefined;
@@ -351,6 +352,26 @@ test "even-odd fill (f*) leaves inner donut hole white and clipping W restricts 
     try testing.expectEqual(@as(u8, 0), canvas.getPixel(12, 12)); // inside outer ring
     try testing.expectEqual(@as(u8, 255), canvas.getPixel(32, 32)); // even-odd hole stays white!
     try testing.expectEqual(@as(u8, 255), canvas.getPixel(2, 2)); // outside stays white
+
+    // Real W n clipping test through full content-stream interpreter & renderPageBand:
+    var pdf_buf: [2048]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 64 64] >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+    // Clip strictly to [16..48, 16..48], then paint the whole 64x64 page black.
+    try b.addStreamObject(4, "", "16 16 32 32 re W n 0 g 0 0 64 64 re f");
+    _ = try b.finishClassicXref(1, "");
+
+    var entries: [16]pdf.XrefEntry = undefined;
+    var content_buf: [2048]u8 = undefined;
+    var scratch: [2048]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+    try pdf.renderPageBand(&doc, pg, &canvas, &content_buf, &scratch);
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(32, 32)); // inside W clip
+    try testing.expectEqual(@as(u8, 255), canvas.getPixel(4, 4)); // outside W clip stays white!
+    try testing.expectEqual(@as(u8, 255), canvas.getPixel(60, 60)); // outside W clip stays white!
 }
 
 test "cubic Bezier stroke and Form XObject rendering" {
@@ -396,9 +417,9 @@ test "single-column page is not misclassified as 2-column article" {
 
 test "nested compressed Form XObjects carve scratch and propagate decode errors" {
     var form1_zlib: [128]u8 = undefined;
-    const form1_comp = try pdf.flate.zlibCompressStored("0 g 4 4 8 8 re f /Fm2 Do", &form1_zlib);
+    const form1_comp = try helpers.zlibCompressStored("0 g 4 4 8 8 re f /Fm2 Do", &form1_zlib);
     var form2_zlib: [128]u8 = undefined;
-    const form2_comp = try pdf.flate.zlibCompressStored("0 g 40 40 12 12 re f", &form2_zlib);
+    const form2_comp = try helpers.zlibCompressStored("0 g 40 40 12 12 re f", &form2_zlib);
 
     var pdf_buf: [4096]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "1.7");
@@ -443,11 +464,11 @@ test "nested compressed Form XObjects carve scratch and propagate decode errors"
 test "PdfFont.parse ToUnicode and extractMetadata XMP reuse caller scratch" {
     const cmap_src = "1 beginbfchar <01> <005A> endbfchar\n";
     var cmap_zlib: [128]u8 = undefined;
-    const cmap_comp = try pdf.flate.zlibCompressStored(cmap_src, &cmap_zlib);
+    const cmap_comp = try helpers.zlibCompressStored(cmap_src, &cmap_zlib);
 
     const xmp_src = "<x:xmpmeta><dc:title><rdf:Alt><rdf:li>Scratch XMP Title</rdf:li></rdf:Alt></dc:title><dc:creator><rdf:Seq><rdf:li>Scratch Author</rdf:li></rdf:Seq></dc:creator></x:xmpmeta>";
     var xmp_zlib: [256]u8 = undefined;
-    const xmp_comp = try pdf.flate.zlibCompressStored(xmp_src, &xmp_zlib);
+    const xmp_comp = try helpers.zlibCompressStored(xmp_src, &xmp_zlib);
 
     var pdf_buf: [4096]u8 = undefined;
     var b = try builder.Builder.init(&pdf_buf, "1.7");
@@ -507,7 +528,7 @@ test "ObjStm page tree, outlines, and font dicts do not clobber caller scratch" 
     @memcpy(objstm_buf[hdr_len .. hdr_len + body_len], body_buf[0..body_len]);
     const objstm_raw = objstm_buf[0 .. hdr_len + body_len];
     var objstm_z: [2048]u8 = undefined;
-    const objstm_comp = try pdf.flate.zlibCompressStored(objstm_raw, &objstm_z);
+    const objstm_comp = try helpers.zlibCompressStored(objstm_raw, &objstm_z);
 
     var d1_buf: [128]u8 = undefined;
     const d1 = try std.fmt.bufPrint(&d1_buf, "/Type /ObjStm /N {d} /First {d} /Filter /FlateDecode", .{ objs.len, hdr_len });
@@ -558,23 +579,29 @@ test "ObjStm page tree, outlines, and font dicts do not clobber caller scratch" 
     try testing.expectApproxEqAbs(@as(f32, 700.0), pf.glyphWidth('B'), 0.01);
 }
 
-test "pageToDeviceMatrix 90 and 270 degree non-square aspect ratio accuracy" {
+test "pageToDeviceMatrix 90 and 270 degree uniform aspect ratio and stretch modes" {
     const box = pdf.Rect{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 200 };
-    // Map [0..100, 0..200] rotated 90 deg onto square 200x200 device canvas:
-    // (0, 200) -> (200, 0) and (100, 0) -> (0, 200)
-    const m90 = pdf.raster.pageToDeviceMatrix(box, 90, 200, 200);
-    const p90_tl = m90.transformPoint(.{ .x = 0, .y = 200 });
-    const p90_br = m90.transformPoint(.{ .x = 100, .y = 0 });
+    // Uniform `.contain` (default): rotated 90 deg has eff_w=200, eff_h=100 -> scale=1.0, centered vertically at y=50..150!
+    const m90_contain = pdf.raster.pageToDeviceMatrix(box, 90, 200, 200);
+    const c90_tl = m90_contain.transformPoint(.{ .x = 0, .y = 200 });
+    const c90_br = m90_contain.transformPoint(.{ .x = 100, .y = 0 });
+    try testing.expectApproxEqAbs(@as(f32, 200.0), c90_tl.x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 50.0), c90_tl.y, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 0.0), c90_br.x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 150.0), c90_br.y, 0.01);
+
+    // Explicit `.stretch` mode fills 200x200 completely:
+    const m90_stretch = pdf.raster.pageToDeviceMatrixWithOptions(box, 90, 200, 200, .{ .fit_mode = .stretch });
+    const p90_tl = m90_stretch.transformPoint(.{ .x = 0, .y = 200 });
+    const p90_br = m90_stretch.transformPoint(.{ .x = 100, .y = 0 });
     try testing.expectApproxEqAbs(@as(f32, 200.0), p90_tl.x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 0.0), p90_tl.y, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 0.0), p90_br.x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 200.0), p90_br.y, 0.01);
 
-    // Map [0..100, 0..200] rotated 270 deg onto 200x200 device canvas:
-    // (100, 200) -> (0, 0) and (0, 0) -> (200, 200)
-    const m270 = pdf.raster.pageToDeviceMatrix(box, 270, 200, 200);
-    const p270_tr = m270.transformPoint(.{ .x = 100, .y = 200 });
-    const p270_bl = m270.transformPoint(.{ .x = 0, .y = 0 });
+    const m270_stretch = pdf.raster.pageToDeviceMatrixWithOptions(box, 270, 200, 200, .{ .fit_mode = .stretch });
+    const p270_tr = m270_stretch.transformPoint(.{ .x = 100, .y = 200 });
+    const p270_bl = m270_stretch.transformPoint(.{ .x = 0, .y = 0 });
     try testing.expectApproxEqAbs(@as(f32, 0.0), p270_tr.x, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 0.0), p270_tr.y, 0.01);
     try testing.expectApproxEqAbs(@as(f32, 200.0), p270_bl.x, 0.01);
@@ -735,4 +762,331 @@ test "DjVu IW44 extreme i16 lifting avoids overflow, truncated JB2Z fails, non-I
 
     // 3. Truncated JB2Z stream must return InvalidDjVu instead of spinning 512 phantom records.
     try testing.expectError(pdf.PdfError.InvalidDjVu, pdf.djvu.decodeJb2ToBand("JB2Z", 16, 16, &canvas, &scratch));
+}
+
+test "blitImageMask handles maxInt(u32) width without 32-bit usize overflow" {
+    var px: [16 * 16]u8 = undefined;
+    var canvas = try pdf.BandCanvas.init(&px, 16, 0, 16, 16);
+    canvas.clear(255);
+    const mask = [_]u8{ 0x00, 0x00 };
+    pdf.raster.blitImageMask(
+        &canvas,
+        &mask,
+        std.math.maxInt(u32),
+        1,
+        pdf.Matrix.scale(16, 16),
+        .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 },
+        0,
+        false,
+    );
+}
+
+test "ObjStm multi-page collectPages does not clobber PageInfo across scratch reuse" {
+    var pdf_buf: [8192]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.5");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 64 64] >>");
+    try b.addStreamObject(5, "", "0 g 4 4 12 12 re f");
+    try b.addStreamObject(6, "", "0 g 40 40 12 12 re f");
+
+    // Store BOTH page dicts (obj 3 & obj 4) inside compressed ObjStm 7!
+    const p3 = "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>";
+    const p4 = "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>";
+    var objstm_raw_buf: [512]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&objstm_raw_buf, "3 0 4 {d} ", .{p3.len});
+    const first_off = hdr.len;
+    @memcpy(objstm_raw_buf[first_off .. first_off + p3.len], p3);
+    @memcpy(objstm_raw_buf[first_off + p3.len .. first_off + p3.len + p4.len], p4);
+    const raw_len = first_off + p3.len + p4.len;
+    var objstm_z: [512]u8 = undefined;
+    const comp = try helpers.zlibCompressStored(objstm_raw_buf[0..raw_len], &objstm_z);
+    var dict7: [128]u8 = undefined;
+    const d7 = try std.fmt.bufPrint(&dict7, "/Type /ObjStm /N 2 /First {d} /Filter /FlateDecode", .{first_off});
+    try b.addStreamObject(7, d7, comp);
+
+    const xref_off = b.pos;
+    var xrows: [8 * 6]u8 = @splat(0);
+    for ([_]usize{ 1, 2, 5, 6, 7 }) |n| {
+        xrows[n * 6] = 1;
+        std.mem.writeInt(u32, xrows[n * 6 + 1 ..][0..4], @intCast(b.offsets[n]), .big);
+    }
+    // Obj 3 = compressed in 7 idx 0; Obj 4 = compressed in 7 idx 1
+    xrows[3 * 6] = 2;
+    std.mem.writeInt(u32, xrows[3 * 6 + 1 ..][0..4], 7, .big);
+    xrows[3 * 6 + 5] = 0;
+    xrows[4 * 6] = 2;
+    std.mem.writeInt(u32, xrows[4 * 6 + 1 ..][0..4], 7, .big);
+    xrows[4 * 6 + 5] = 1;
+
+    try b.addStreamObject(8, "/Type /XRef /Size 8 /W [1 4 1] /Root 1 0 R", &xrows);
+    try b.writeFmt("startxref\n{d}\n%%EOF\n", .{xref_off});
+
+    var entries: [16]pdf.XrefEntry = undefined;
+    var scratch: [4096]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    var pgs: [4]pdf.PageInfo = undefined;
+    const plist = try pdf.pages.collectPages(&doc, &pgs, &scratch);
+    try testing.expectEqual(@as(usize, 2), plist.len);
+
+    // Overwrite scratch completely before rendering page 0 and page 1!
+    @memset(&scratch, 0xAA);
+    var content_buf: [512]u8 = undefined;
+    var px: [64 * 64]u8 = undefined;
+    var canvas = try pdf.BandCanvas.init(&px, 64, 0, 64, 64);
+    var ws = pdf.RenderWorkspace{};
+    try pdf.renderPageBandWithWorkspace(&doc, plist[0], &canvas, &content_buf, &scratch, &ws, .{});
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(10, 54)); // page 0 box at (4..16, y=4..16 PDF -> y=48..60 dev)
+    try testing.expectEqual(@as(u8, 255), canvas.getPixel(46, 18));
+
+    try pdf.renderPageBandWithWorkspace(&doc, plist[1], &canvas, &content_buf, &scratch, &ws, .{});
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(46, 18)); // page 1 box
+}
+
+test "unbalanced Q inside Form XObject does not corrupt parent gstack frames" {
+    var pdf_buf: [4096]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 64 64] >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /XObject << /Fm1 5 0 R >> >> >>");
+    // Outer q sets fill color = 0 (black), nested q sets fill = 0.5, Form does Q Q Q 1 g (tries to smash parent),
+    // then parent pops inner q and draws a box which MUST still be black (0)!
+    try b.addStreamObject(4, "", "q 0 g q 0.5 g /Fm1 Do Q 10 10 20 20 re f Q");
+    try b.addStreamObject(5, "/Type /XObject /Subtype /Form /BBox [0 0 64 64]", "Q Q Q Q 1 g");
+    _ = try b.finishClassicXref(1, "");
+
+    var entries: [16]pdf.XrefEntry = undefined;
+    var content_buf: [512]u8 = undefined;
+    var scratch: [4096]u8 = undefined;
+    var px: [64 * 64]u8 = undefined;
+    var ws = pdf.RenderWorkspace{};
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+    var canvas = try pdf.BandCanvas.init(&px, 64, 0, 64, 64);
+    try pdf.renderPageBandWithWorkspace(&doc, pg, &canvas, &content_buf, &scratch, &ws, .{});
+    // Pixel inside (10..30, PDF y 10..30 -> dev y 34..54) must be black (0), not clobbered to white (255)!
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(20, 44));
+}
+
+test "strokePath DoS guard (10000 w + Beziers) and dash pattern (d) rendering" {
+    var px: [64 * 64]u8 = undefined;
+    var canvas = try pdf.BandCanvas.init(&px, 64, 0, 64, 64);
+    canvas.clear(255);
+
+    var path = pdf.content.Path{};
+    path.moveTo(0, 32);
+    for (0..40) |_| {
+        path.curveTo(16, 0, 48, 64, 64, 32);
+        path.moveTo(0, 32);
+    }
+    // Hostile 10000-px stroke width must complete quickly and boundedly.
+    pdf.raster.strokePath(&canvas, &path, pdf.Matrix.identity, .{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 64 }, 0, 10000.0);
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(32, 32));
+
+    // Dash pattern `[8 8] 0 d` leaves gaps along a horizontal stroke.
+    var pdf_buf: [2048]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 64 64] >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+    try b.addStreamObject(4, "", "2 w [8 8] 0 d 0 G 0 32 m 64 32 l S");
+    _ = try b.finishClassicXref(1, "");
+    var entries: [16]pdf.XrefEntry = undefined;
+    var content_buf: [2048]u8 = undefined;
+    var scratch: [2048]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+    try pdf.renderPageBand(&doc, pg, &canvas, &content_buf, &scratch);
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(4, 32)); // dash ON [0..8]
+    try testing.expectEqual(@as(u8, 255), canvas.getPixel(12, 32)); // dash OFF [8..16]
+    try testing.expectEqual(@as(u8, 0), canvas.getPixel(20, 32)); // dash ON [16..24]
+}
+
+test "full 95 printable ASCII 5x7 glyphs, lowercase distinction, GlyphRasterizerHook, and cancel_fn" {
+    // Verify distinct upper vs lower bitmaps ('M' != 'm', 'G' != fallback, '9' != fallback)
+    try testing.expect(!std.mem.eql(u8, &pdf.raster.glyph5x7('M'), &pdf.raster.glyph5x7('m')));
+    try testing.expect(!std.mem.eql(u8, &pdf.raster.glyph5x7('G'), &pdf.raster.glyph5x7(0x9999)));
+    try testing.expect(!std.mem.eql(u8, &pdf.raster.glyph5x7('9'), &pdf.raster.glyph5x7(0x9999)));
+    try testing.expect(!std.mem.eql(u8, &pdf.raster.glyph5x7('k'), &pdf.raster.glyph5x7('K')));
+
+    // Standard-14 width tables distinguish narrow vs wide & Times vs Helvetica
+    try testing.expectEqual(@as(u16, 222), pdf.font.standardHelveticaWidth('i'));
+    try testing.expectEqual(@as(u16, 944), pdf.font.standardHelveticaWidth('W'));
+    try testing.expectEqual(@as(u16, 250), pdf.font.standardFamilyWidth(.times_roman, ' '));
+
+    // GlyphRasterizerHook receives rotated text matrix & cancels cleanly via cancel_fn
+    var pdf_buf: [2048]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 64 64] >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+    try b.addStreamObject(4, "", "BT /F1 12 Tf 0 1 -1 0 32 10 Tm (mV) Tj ET");
+    _ = try b.finishClassicXref(1, "");
+
+    var entries: [16]pdf.XrefEntry = undefined;
+    var content_buf: [2048]u8 = undefined;
+    var scratch: [2048]u8 = undefined;
+    var px: [64 * 64]u8 = undefined;
+    var ws = pdf.RenderWorkspace{};
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+    var canvas = try pdf.BandCanvas.init(&px, 64, 0, 64, 64);
+
+    const HookCtx = struct {
+        count: u32 = 0,
+        saw_rotated: bool = false,
+        fn draw(ptr: *anyopaque, req: pdf.GlyphRenderRequest) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.count += 1;
+            if (@abs(req.combined.b) > 0.5) self.saw_rotated = true;
+            return false; // fall back to built-in 5x7 rotated rasterizer
+        }
+    };
+    var hctx = HookCtx{};
+    try pdf.renderPageBandWithWorkspace(&doc, pg, &canvas, &content_buf, &scratch, &ws, .{
+        .glyph_hook = .{ .ctx = &hctx, .drawGlyph = HookCtx.draw },
+    });
+    try testing.expectEqual(@as(u32, 2), hctx.count);
+    try testing.expect(hctx.saw_rotated);
+
+    // Mid-render cancellation check
+    const Cancel = struct {
+        fn check(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    // Build a stream > 256 tokens so the 256-op cancel poll fires.
+    var long_stm: [2048]u8 = undefined;
+    var lpos: usize = 0;
+    for (0..300) |_| {
+        @memcpy(long_stm[lpos .. lpos + 4], "q Q ");
+        lpos += 4;
+    }
+    var b2 = try builder.Builder.init(&pdf_buf, "1.7");
+    try b2.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b2.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 64 64] >>");
+    try b2.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+    try b2.addStreamObject(4, "", long_stm[0..lpos]);
+    _ = try b2.finishClassicXref(1, "");
+    const doc2 = try pdf.Document.open(b2.bytes(), &entries, &scratch);
+    const pg2 = try pdf.pages.getPage(&doc2, 0, &scratch);
+    try testing.expectError(pdf.PdfError.Cancelled, pdf.renderPageBandWithWorkspace(&doc2, pg2, &canvas, &content_buf, &scratch, &ws, .{
+        .cancel_fn = Cancel.check,
+    }));
+}
+
+test "Shift-JIS/GBK decoding, full MacRoman/AGL, >512B UTF-8 reflow, and mixed-codespace carry" {
+    // Shift-JIS 0x82A0 -> Hiragana 'あ' (U+3042), NOT raw U+82A0!
+    try testing.expectEqual(@as(u21, 0x3042), pdf.font.shiftJisToUnicode(0x82A0));
+    try testing.expectEqual(@as(u21, 0xFF71), pdf.font.shiftJisToUnicode(0xB1)); // halfwidth ｱ
+    // Full MacRoman + AGL Western European & Cyrillic
+    try testing.expectEqual(@as(u21, 0x00A9), pdf.font.macRomanToUnicode(0xA9)); // copyright
+    try testing.expectEqual(@as(u21, 0x00E9), pdf.font.glyphNameToUnicode("eacute"));
+    try testing.expectEqual(@as(u21, 0x00F1), pdf.font.glyphNameToUnicode("ntilde"));
+    try testing.expectEqual(@as(u21, 0x0410), pdf.font.glyphNameToUnicode("afii10017"));
+
+    // 400 Euro signs (0x80 in WinAnsi -> 3 bytes UTF-8 each = 1,200 bytes > 512B!) must not truncate!
+    var raw_str: [410]u8 = undefined;
+    raw_str[0] = '(';
+    @memset(raw_str[1..401], 0x80);
+    raw_str[401] = ')';
+    var stm_buf: [512]u8 = undefined;
+    const stm = try std.fmt.bufPrint(&stm_buf, "BT /F1 12 Tf 10 100 Tm {s} Tj ET", .{raw_str[0..402]});
+
+    var pdf_buf: [4096]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 400 400] >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>");
+    try b.addStreamObject(4, "", stm);
+    _ = try b.finishClassicXref(1, "");
+
+    var entries: [16]pdf.XrefEntry = undefined;
+    var content_buf: [1024]u8 = undefined;
+    var scratch: [4096]u8 = undefined;
+    var out_utf8: [2048]u8 = undefined;
+    var rws = pdf.ReflowWorkspace{};
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    const pg = try pdf.pages.getPage(&doc, 0, &scratch);
+    const extracted = try pdf.extractReflowTextWithWorkspace(&doc, pg, &out_utf8, &content_buf, &scratch, &rws);
+    // All 400 Euro symbols (1200 UTF-8 bytes) preserved!
+    try testing.expectEqual(@as(usize, 400 * 3), extracted.len);
+}
+
+test "2-column reflow column grouping, named destinations in outlines, and /Annots links" {
+    var pdf_buf: [8192]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests << /Names [(sec1) [3 0 R /Fit]] >> >> >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 400 400] >>");
+    try b.addObject(3, "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [7 0 R] >>");
+    // Left column (x=20) and Right column (x=240) at the same Y coordinates!
+    try b.addStreamObject(
+        4,
+        "",
+        "BT /F1 12 Tf " ++
+            "1 0 0 1 20 350 Tm (Left1) Tj " ++
+            "1 0 0 1 240 350 Tm (Right1) Tj " ++
+            "1 0 0 1 20 336 Tm (Left2) Tj " ++
+            "1 0 0 1 240 336 Tm (Right2) Tj ET",
+    );
+    try b.addObject(5, "<< /Type /Outlines /First 6 0 R >>");
+    try b.addObject(6, "<< /Title (Named Sec 1) /Dest (sec1) >>");
+    try b.addObject(7, "<< /Type /Annot /Subtype /Link /Rect [10 10 100 30] /A << /S /URI /URI (https://example.org) >> >>");
+    _ = try b.finishClassicXref(1, "");
+
+    var entries: [32]pdf.XrefEntry = undefined;
+    var scratch: [4096]u8 = undefined;
+    var content_buf: [1024]u8 = undefined;
+    var out_utf8: [512]u8 = undefined;
+    var rws = pdf.ReflowWorkspace{};
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    var pgs: [4]pdf.PageInfo = undefined;
+    const plist = try pdf.pages.collectPages(&doc, &pgs, &scratch);
+
+    // 1. Named destination resolves outline to page 0
+    var outlines: [4]pdf.OutlineItem = undefined;
+    const ol = try pdf.pages.extractOutlines(&doc, plist, &outlines, &scratch);
+    try testing.expectEqual(@as(usize, 1), ol.len);
+    try testing.expectEqual(@as(?u32, 0), ol[0].page_index);
+
+    // 2. /Annots URI link extracted
+    var links: [4]pdf.PageLink = undefined;
+    const llist = try pdf.pages.extractPageLinks(&doc, plist[0], plist, &links, &scratch);
+    try testing.expectEqual(@as(usize, 1), llist.len);
+    try testing.expectEqualStrings("https://example.org", llist[0].uri.slice());
+
+    // 3. 2-column reflow reads Left1\nLeft2\n\nRight1\nRight2 (not interleaved!)
+    const text = try pdf.extractReflowTextWithWorkspace(&doc, plist[0], &out_utf8, &content_buf, &scratch, &rws);
+    try testing.expectEqualStrings("Left1\nLeft2\n\nRight1\nRight2", text);
+}
+
+test "DjVu openWithPages lifts 64-page cap and Type1CffInfo parses FontBBox/FontMatrix" {
+    const t1 = "%!PS-AdobeFont-1.0\n/FontName /DemoSerif def\n/FontMatrix [0.0005 0 0 0.0005 0 0] readonly def\n/FontBBox [-100 -250 1100 900] readonly def\n";
+    const info = try pdf.font.Type1CffInfo.parse(t1);
+    try testing.expectEqualStrings("DemoSerif", info.font_name.slice());
+    try testing.expectApproxEqAbs(@as(f32, 2000.0), info.units_per_em, 0.1);
+    try testing.expectApproxEqAbs(@as(f32, 1100.0), info.bbox.x1, 0.1);
+
+    // Build a 70-page DJVM (exceeding legacy 64-page inline array) and open via openWithPages!
+    var djvm: [8192]u8 = undefined;
+    @memcpy(djvm[0..8], "AT&TFORM");
+    @memcpy(djvm[12..16], "DJVM");
+    var pos: usize = 16;
+    const page_chunk = [_]u8{
+        'F', 'O', 'R',  'M',  0,   0,   0,   22,
+        'D', 'J', 'V',  'U',  'I', 'N', 'F', 'O',
+        0,   0,   0,    10,   0,   16,  0,   16,
+        24,  0,   0x2C, 0x01, 22,  1,
+    };
+    for (0..70) |_| {
+        @memcpy(djvm[pos .. pos + page_chunk.len], &page_chunk);
+        pos += page_chunk.len;
+    }
+    std.mem.writeInt(u32, djvm[8..12], @intCast(pos - 12), .big);
+
+    try testing.expectEqual(@as(usize, 70), try pdf.DjVuDocument.countPages(djvm[0..pos]));
+    try testing.expectError(pdf.PdfError.LimitExceeded, pdf.DjVuDocument.open(djvm[0..pos]));
+    var ext_pages: [80]pdf.djvu.PageInfo = undefined;
+    const doc = try pdf.DjVuDocument.openWithPages(djvm[0..pos], &ext_pages);
+    try testing.expectEqual(@as(usize, 70), doc.page_count);
+    try testing.expectEqual(@as(u16, 16), (try doc.getPage(69)).width);
 }

@@ -28,6 +28,142 @@ pub const PdfError = error{
     InvalidDjVu,
     LimitExceeded,
     OutOfBounds,
+    Cancelled,
+    PasswordRequired,
+};
+
+/// Recommended minimum caller scratch buffer size for general PDF rendering
+/// (covers LZW tables + multi-filter streams + typical page/image objects).
+pub const recommended_scratch_bytes: usize = 64 * 1024;
+
+/// Minimum recommended scratch buffer when single-filter LZW streams may appear.
+pub const min_lzw_scratch_bytes: usize = 32 * 1024;
+
+/// Zero-heap random-access byte reader for streaming large PDFs off storage
+/// (e.g. microSD / flash / host files) without loading the entire file into RAM.
+pub const SeekReader = struct {
+    ctx: *anyopaque,
+    size: u64,
+    readAtFn: *const fn (ctx: *anyopaque, offset: u64, dst: []u8) PdfError!usize,
+
+    pub fn readAt(self: SeekReader, offset: u64, dst: []u8) PdfError!usize {
+        if (offset >= self.size or dst.len == 0) return 0;
+        const avail = self.size - offset;
+        const want: usize = @intCast(@min(@as(u64, dst.len), avail));
+        return self.readAtFn(self.ctx, offset, dst[0..want]);
+    }
+
+    pub fn readExactAt(self: SeekReader, offset: u64, dst: []u8) PdfError!void {
+        var done: usize = 0;
+        while (done < dst.len) {
+            const n = try self.readAt(offset + done, dst[done..]);
+            if (n == 0) return PdfError.UnexpectedEof;
+            done += n;
+        }
+    }
+};
+
+/// Adapts an in-memory byte slice to the `SeekReader` interface.
+pub const SliceReader = struct {
+    data: []const u8,
+
+    pub fn reader(self: *SliceReader) SeekReader {
+        return .{
+            .ctx = self,
+            .size = self.data.len,
+            .readAtFn = readAtImpl,
+        };
+    }
+
+    fn readAtImpl(ctx: *anyopaque, offset: u64, dst: []u8) PdfError!usize {
+        const self: *const SliceReader = @ptrCast(@alignCast(ctx));
+        if (offset >= self.data.len) return 0;
+        const off: usize = @intCast(offset);
+        const take = @min(dst.len, self.data.len - off);
+        @memcpy(dst[0..take], self.data[off .. off + take]);
+        return take;
+    }
+};
+
+/// Zero-heap caller-backed LRU page cache wrapping any `SeekReader`.
+/// Divides caller-supplied `cache_buf` into `page_size`-byte slots (default 4 KiB).
+pub const CachedSeekReader = struct {
+    pub const page_size: usize = 4096;
+    pub const max_slots: usize = 64;
+
+    inner: SeekReader,
+    cache_buf: []u8,
+    slot_count: usize,
+    slot_page: [max_slots]u64 = @splat(std.math.maxInt(u64)),
+    slot_len: [max_slots]u16 = @splat(0),
+    slot_age: [max_slots]u32 = @splat(0),
+    tick: u32 = 0,
+
+    pub fn init(inner: SeekReader, cache_buf: []u8) CachedSeekReader {
+        const slots = @min(cache_buf.len / page_size, max_slots);
+        return .{
+            .inner = inner,
+            .cache_buf = cache_buf,
+            .slot_count = slots,
+        };
+    }
+
+    pub fn reader(self: *CachedSeekReader) SeekReader {
+        return .{
+            .ctx = self,
+            .size = self.inner.size,
+            .readAtFn = readAtImpl,
+        };
+    }
+
+    fn readAtImpl(ctx: *anyopaque, offset: u64, dst: []u8) PdfError!usize {
+        const self: *CachedSeekReader = @ptrCast(@alignCast(ctx));
+        if (self.slot_count == 0) return self.inner.readAt(offset, dst);
+        if (offset >= self.inner.size or dst.len == 0) return 0;
+
+        var done: usize = 0;
+        var cur_off = offset;
+        while (done < dst.len and cur_off < self.inner.size) {
+            const pg = cur_off / page_size;
+            const in_pg: usize = @intCast(cur_off % page_size);
+            const slot = try self.ensurePage(pg);
+            const valid_len: usize = self.slot_len[slot];
+            if (in_pg >= valid_len) break;
+            const take = @min(dst.len - done, valid_len - in_pg);
+            const base = slot * page_size;
+            @memcpy(dst[done .. done + take], self.cache_buf[base + in_pg .. base + in_pg + take]);
+            done += take;
+            cur_off += take;
+        }
+        return done;
+    }
+
+    fn ensurePage(self: *CachedSeekReader, pg: u64) PdfError!usize {
+        self.tick +%= 1;
+        var oldest_slot: usize = 0;
+        var oldest_age: u32 = std.math.maxInt(u32);
+        for (0..self.slot_count) |i| {
+            if (self.slot_page[i] == pg) {
+                self.slot_age[i] = self.tick;
+                return i;
+            }
+            if (self.slot_page[i] == std.math.maxInt(u64)) {
+                oldest_slot = i;
+                oldest_age = 0;
+                break;
+            }
+            if (self.slot_age[i] < oldest_age) {
+                oldest_age = self.slot_age[i];
+                oldest_slot = i;
+            }
+        }
+        const base = oldest_slot * page_size;
+        const n = try self.inner.readAt(pg * page_size, self.cache_buf[base .. base + page_size]);
+        self.slot_page[oldest_slot] = pg;
+        self.slot_len[oldest_slot] = @intCast(n);
+        self.slot_age[oldest_slot] = self.tick;
+        return oldest_slot;
+    }
 };
 
 pub const Point = struct {
@@ -305,20 +441,22 @@ pub const BandCanvas = struct {
         const lo = @max(x0, 0);
         const hi = @min(x1, max_x);
         if (lo > hi) return;
+        const ly: usize = @intCast(uy - self.band_y);
+        const row_start = std.math.mul(usize, ly, self.width) catch return;
+        const row_end = std.math.add(usize, row_start, self.width) catch return;
+        if (row_end > self.pixels.len) return;
+        const row = self.pixels[row_start..row_end];
+        const lo_u: usize = @intCast(lo);
+        const hi_excl: usize = @as(usize, @intCast(hi)) + 1;
         if (alpha == 255) {
-            const ly: usize = @intCast(uy - self.band_y);
-            const row_start = std.math.mul(usize, ly, self.width) catch return;
-            const row_end = std.math.add(usize, row_start, self.width) catch return;
-            if (row_end > self.pixels.len) return;
-            const row = self.pixels[row_start..row_end];
-            const lo_u: usize = @intCast(lo);
-            const hi_excl: usize = @as(usize, @intCast(hi)) + 1;
             @memset(row[lo_u..hi_excl], gray);
             return;
         }
-        var x = lo;
-        while (x <= hi) : (x += 1) {
-            self.blendPixel(x, y, gray, alpha);
+        const a: u32 = alpha;
+        const inv_a: u32 = 255 - a;
+        const src_term: u32 = @as(u32, gray) * a + 127;
+        for (row[lo_u..hi_excl]) |*px| {
+            px.* = @intCast((src_term + @as(u32, px.*) * inv_a) / 255);
         }
     }
 

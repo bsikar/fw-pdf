@@ -44,8 +44,6 @@ pub const EncryptParams = struct {
     o_len: usize = 0,
     u: [48]u8 = @splat(0),
     u_len: usize = 0,
-    oe: [32]u8 = @splat(0),
-    oe_len: usize = 0,
     ue: [32]u8 = @splat(0),
     ue_len: usize = 0,
     file_id: [64]u8 = @splat(0),
@@ -114,14 +112,6 @@ pub const SecurityHandler = struct {
                     h.params.ue_len = take;
                 }
             }
-            if (try lexer.dictLookup(encrypt_dict, "OE")) |oev| {
-                if (oev.asString()) |sv| {
-                    const dec = try sv.decode(&tmp_str);
-                    const take = @min(dec.len, h.params.oe.len);
-                    @memcpy(h.params.oe[0..take], dec[0..take]);
-                    h.params.oe_len = take;
-                }
-            }
         }
 
         const id_take = @min(file_id.len, h.params.file_id.len);
@@ -187,24 +177,28 @@ pub const SecurityHandler = struct {
         const val_salt = self.params.u[32..40];
         const key_salt = self.params.u[40..48];
 
+        // Verify password hash before deriving the file-key unwrap key so failed
+        // R=6 authentication attempts do not pay a second Algorithm 2.B pass.
         var check_hash: [32]u8 = undefined;
-        var unwrap_key: [32]u8 = undefined;
         if (self.params.r == 5) {
             var h1 = Sha256.init(.{});
             h1.update(pw);
             h1.update(val_salt);
             h1.final(&check_hash);
+        } else {
+            check_hash = hashR6(pw, val_salt, &.{});
+        }
+        if (!std.mem.eql(u8, &check_hash, self.params.u[0..32])) return PdfError.InvalidPassword;
 
+        var unwrap_key: [32]u8 = undefined;
+        if (self.params.r == 5) {
             var h2 = Sha256.init(.{});
             h2.update(pw);
             h2.update(key_salt);
             h2.final(&unwrap_key);
         } else {
-            check_hash = hashR6(pw, val_salt, &.{});
             unwrap_key = hashR6(pw, key_salt, &.{});
         }
-
-        if (!std.mem.eql(u8, &check_hash, self.params.u[0..32])) return PdfError.InvalidPassword;
 
         const zero_iv: [16]u8 = @splat(0);
         _ = try aes256CbcDecryptRaw(unwrap_key, zero_iv, self.params.ue[0..32], self.file_key[0..32]);
@@ -475,26 +469,6 @@ pub fn rc4Apply(key: []const u8, src: []const u8, out: []u8) void {
     }
 }
 
-pub fn aes128CbcEncryptPkcs7(key: [16]u8, iv: [16]u8, plain: []const u8, out: []u8) PdfError![]u8 {
-    const pad: usize = 16 - (plain.len % 16);
-    const total = std.math.add(usize, plain.len, pad) catch return PdfError.BufferTooSmall;
-    if (out.len < 16 or out.len - 16 < total) return PdfError.BufferTooSmall;
-    @memcpy(out[0..16], &iv);
-    const ctx = Aes128.initEnc(key);
-    var prev = iv;
-    var pos: usize = 0;
-    while (pos < total) : (pos += 16) {
-        var blk: [16]u8 = undefined;
-        for (0..16) |j| {
-            const p_byte: u8 = if (pos + j < plain.len) plain[pos + j] else @intCast(pad);
-            blk[j] = p_byte ^ prev[j];
-        }
-        ctx.encrypt(out[16 + pos ..][0..16], &blk);
-        prev = out[16 + pos ..][0..16].*;
-    }
-    return out[0 .. 16 + total];
-}
-
 pub fn aes128CbcDecryptPkcs7(key: [16]u8, iv: [16]u8, cipher: []const u8, out: []u8) PdfError![]u8 {
     if (cipher.len == 0 or (cipher.len % 16) != 0) return PdfError.CorruptStream;
     if (out.len < cipher.len) return PdfError.BufferTooSmall;
@@ -511,21 +485,6 @@ pub fn aes128CbcDecryptPkcs7(key: [16]u8, iv: [16]u8, cipher: []const u8, out: [
     return unpadPkcs7(out[0..cipher.len]);
 }
 
-pub fn aes256CbcEncryptRaw(key: [32]u8, iv: [16]u8, plain: []const u8, out: []u8) PdfError![]u8 {
-    if (plain.len == 0 or (plain.len % 16) != 0) return PdfError.CorruptStream;
-    if (out.len < plain.len) return PdfError.BufferTooSmall;
-    const ctx = Aes256.initEnc(key);
-    var prev = iv;
-    var pos: usize = 0;
-    while (pos < plain.len) : (pos += 16) {
-        var blk: [16]u8 = undefined;
-        for (0..16) |j| blk[j] = plain[pos + j] ^ prev[j];
-        ctx.encrypt(out[pos..][0..16], &blk);
-        prev = out[pos..][0..16].*;
-    }
-    return out[0..plain.len];
-}
-
 pub fn aes256CbcDecryptRaw(key: [32]u8, iv: [16]u8, cipher: []const u8, out: []u8) PdfError![]u8 {
     if (cipher.len == 0 or (cipher.len % 16) != 0) return PdfError.CorruptStream;
     if (out.len < cipher.len) return PdfError.BufferTooSmall;
@@ -540,26 +499,6 @@ pub fn aes256CbcDecryptRaw(key: [32]u8, iv: [16]u8, cipher: []const u8, out: []u
         prev = ct_blk;
     }
     return out[0..cipher.len];
-}
-
-pub fn aes256CbcEncryptPkcs7(key: [32]u8, iv: [16]u8, plain: []const u8, out: []u8) PdfError![]u8 {
-    const pad: usize = 16 - (plain.len % 16);
-    const total = std.math.add(usize, plain.len, pad) catch return PdfError.BufferTooSmall;
-    if (out.len < 16 or out.len - 16 < total) return PdfError.BufferTooSmall;
-    @memcpy(out[0..16], &iv);
-    const ctx = Aes256.initEnc(key);
-    var prev = iv;
-    var pos: usize = 0;
-    while (pos < total) : (pos += 16) {
-        var blk: [16]u8 = undefined;
-        for (0..16) |j| {
-            const p_byte: u8 = if (pos + j < plain.len) plain[pos + j] else @intCast(pad);
-            blk[j] = p_byte ^ prev[j];
-        }
-        ctx.encrypt(out[16 + pos ..][0..16], &blk);
-        prev = out[16 + pos ..][0..16].*;
-    }
-    return out[0 .. 16 + total];
 }
 
 pub fn aes256CbcDecryptPkcs7(key: [32]u8, iv: [16]u8, cipher: []const u8, out: []u8) PdfError![]u8 {

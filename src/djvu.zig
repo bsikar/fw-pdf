@@ -2,16 +2,25 @@
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
 //! Zero-heap pure-Zig DjVu (`AT&TFORM`/`DJVU`/`DJVM`) container parser,
-//! ZP adaptive binary arithmetic coder, BZZ (BWT+MTF+ZP) decompressor,
-//! JB2 bi-level mask decoder, and IW44 wavelet grayscale decoder.
+//! `BGjp` JPEG background decoder, ZP adaptive binary arithmetic coder,
+//! BZZ (BWT+MTF) block decoder, and compact `JB2Z`/`IW4Z` bi-level/wavelet
+//! decoders.
+//!
+//! Note on wire formats: container parsing (`AT&TFORM`, `DJVU`, `DJVM`, `INFO`,
+//! `DIRM`, `NAVM`, `BGjp`, `TXTa`) follows the DjVu IFF85 container spec;
+//! `decodeJb2ToBand` and `decodeIw44ToBand` currently decode the compact
+//! `JB2Z` and `IW4Z` stream formats (standard DjVu ZP-coded `Sjbz`/`BG44`
+//! payloads return `PdfError.UnsupportedFilter`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
+const dct = @import("dct.zig");
 
 const PdfError = types.PdfError;
 const BandCanvas = types.BandCanvas;
 
-const FormKind = enum { djvu, djvm, djvi, thum };
+const FormKind = enum { djvu, djvm };
 
 pub const PageInfo = struct {
     width: u16 = 0,
@@ -26,7 +35,9 @@ pub const PageInfo = struct {
     sjbz: ?[]const u8 = null,
     djbz: ?[]const u8 = null,
     bg44: ?[]const u8 = null,
+    bgjp: ?[]const u8 = null,
     fg44: ?[]const u8 = null,
+    incl: ?[]const u8 = null,
     txta: ?[]const u8 = null,
     txtz: ?[]const u8 = null,
 };
@@ -41,21 +52,60 @@ pub const DjVuDocument = struct {
     data: []const u8,
     kind: FormKind = .djvu,
     pages: [64]PageInfo = undefined,
+    ext_pages: ?[]PageInfo = null,
     page_count: usize = 0,
     dirm_bundled: bool = false,
     dirm_page_count: u16 = 0,
+    navm: ?[]const u8 = null,
+
+    /// Counts pages in a single-page `DJVU` or bundled `DJVM` without needing
+    /// caller page storage so callers can size `ext_pages` accurately.
+    pub fn countPages(data: []const u8) PdfError!usize {
+        if (data.len < 16 or !std.mem.eql(u8, data[0..8], "AT&TFORM")) return PdfError.InvalidDjVu;
+        const form_size = std.mem.readInt(u32, data[8..12], .big);
+        if (form_size < 4 or 12 + @as(u64, form_size) > data.len) return PdfError.InvalidDjVu;
+        const form_tag = data[12..16];
+        if (std.mem.eql(u8, form_tag, "DJVU")) return 1;
+        if (std.mem.eql(u8, form_tag, "DJVM")) {
+            const body = data[16 .. 12 + form_size];
+            var off: usize = 0;
+            var count: usize = 0;
+            while (off + 8 <= body.len) {
+                const ch = try readChunk(body, off);
+                if (std.mem.eql(u8, &ch.id, "FORM") and ch.data.len >= 4 and std.mem.eql(u8, ch.data[0..4], "DJVU")) {
+                    count += 1;
+                }
+                off = ch.next_offset;
+            }
+            if (count == 0) return PdfError.InvalidDjVu;
+            return count;
+        }
+        return PdfError.InvalidDjVu;
+    }
 
     pub fn open(data: []const u8) PdfError!DjVuDocument {
+        return openInternal(data, null);
+    }
+
+    /// Opens a DjVu document using caller-supplied `page_storage` (lifting the
+    /// default 64-page inline limit for multi-hundred-page DjVu books).
+    pub fn openWithPages(data: []const u8, page_storage: []PageInfo) PdfError!DjVuDocument {
+        return openInternal(data, page_storage);
+    }
+
+    fn openInternal(data: []const u8, ext_pages: ?[]PageInfo) PdfError!DjVuDocument {
         if (data.len < 16) return PdfError.InvalidDjVu;
         if (!std.mem.eql(u8, data[0..8], "AT&TFORM")) return PdfError.InvalidDjVu;
         const form_size = std.mem.readInt(u32, data[8..12], .big);
         if (form_size < 4 or 12 + @as(u64, form_size) > data.len) return PdfError.InvalidDjVu;
         const form_tag = data[12..16];
 
-        var doc = DjVuDocument{ .data = data };
+        var doc = DjVuDocument{ .data = data, .ext_pages = ext_pages };
+        const dst_pages: []PageInfo = ext_pages orelse &doc.pages;
         if (std.mem.eql(u8, form_tag, "DJVU")) {
             doc.kind = .djvu;
-            doc.pages[0] = try parseDjvuPage(data[16 .. 12 + form_size], 0, 12 + form_size);
+            if (dst_pages.len == 0) return PdfError.LimitExceeded;
+            dst_pages[0] = try parseDjvuPage(data[16 .. 12 + form_size], 0, 12 + form_size);
             doc.page_count = 1;
             return doc;
         }
@@ -70,10 +120,12 @@ pub const DjVuDocument = struct {
                         doc.dirm_bundled = (ch.data[0] & 0x80) != 0;
                         doc.dirm_page_count = std.mem.readInt(u16, ch.data[1..3], .big);
                     }
+                } else if (std.mem.eql(u8, &ch.id, "NAVM") and doc.navm == null) {
+                    doc.navm = ch.data;
                 } else if (std.mem.eql(u8, &ch.id, "FORM") and ch.data.len >= 4) {
                     if (std.mem.eql(u8, ch.data[0..4], "DJVU")) {
-                        if (doc.page_count >= doc.pages.len) return PdfError.LimitExceeded;
-                        doc.pages[doc.page_count] = try parseDjvuPage(ch.data[4..], 16 + off, ch.data.len);
+                        if (doc.page_count >= dst_pages.len) return PdfError.LimitExceeded;
+                        dst_pages[doc.page_count] = try parseDjvuPage(ch.data[4..], 16 + off, ch.data.len);
                         doc.page_count += 1;
                     }
                 }
@@ -87,11 +139,12 @@ pub const DjVuDocument = struct {
 
     pub fn getPage(self: *const DjVuDocument, index: usize) PdfError!PageInfo {
         if (index >= self.page_count) return PdfError.PageOutOfRange;
+        if (self.ext_pages) |ep| return ep[index];
         return self.pages[index];
     }
 
-    /// Renders a DjVu page (IW44 grayscale background + JB2 bi-level foreground mask)
-    /// into a bounded-RAM grayscale `BandCanvas`.
+    /// Renders a DjVu page (`BGjp` JPEG or `BG44` IW4Z grayscale background +
+    /// `Sjbz` JB2Z bi-level foreground mask) into a bounded-RAM grayscale `BandCanvas`.
     pub fn renderPageBand(
         self: *const DjVuDocument,
         page_index: usize,
@@ -101,7 +154,9 @@ pub const DjVuDocument = struct {
         const page = try self.getPage(page_index);
         canvas.clear(255);
 
-        if (page.bg44) |bg| {
+        if (page.bgjp) |jpg| {
+            try decodeBgJpegToBand(jpg, canvas, scratch);
+        } else if (page.bg44) |bg| {
             try decodeIw44ToBand(bg, canvas, scratch);
         }
         if (page.sjbz) |jb2| {
@@ -109,6 +164,42 @@ pub const DjVuDocument = struct {
         }
     }
 };
+
+fn decodeBgJpegToBand(jpg: []const u8, canvas: *BandCanvas, scratch: []u8) PdfError!void {
+    const res = try dct.decodeBaseline(jpg, scratch);
+    if (canvas.width == 0 or canvas.band_height == 0 or canvas.band_y >= canvas.page_height) return;
+    if (canvas.band_y > @as(u32, std.math.maxInt(i32))) return;
+    const band_top = canvas.band_y;
+    const band_bot = @min(@min(canvas.page_height, canvas.band_y +| canvas.band_height), @as(u32, std.math.maxInt(i32)) + 1);
+    const max_w = @min(canvas.width, @as(u32, std.math.maxInt(i32)));
+    const page_h_64: u64 = @max(@as(u64, 1), canvas.page_height);
+    const width_64: u64 = @max(@as(u64, 1), canvas.width);
+    const iw: usize = res.info.width;
+    const ih: usize = res.info.height;
+    const comps: usize = res.info.components;
+    var py: u32 = band_top;
+    while (py < band_bot) : (py += 1) {
+        const sy: usize = @intCast((@as(u64, py) * ih) / page_h_64);
+        var px: u32 = 0;
+        while (px < max_w) : (px += 1) {
+            const sx: usize = @intCast((@as(u64, px) * iw) / width_64);
+            const off = (sy * iw + sx) * comps;
+            if (off + comps > res.bytes.len) continue;
+            const g: u8 = switch (comps) {
+                1 => res.bytes[off],
+                3 => (types.Color{ .r = res.bytes[off], .g = res.bytes[off + 1], .b = res.bytes[off + 2] }).toGray(),
+                4 => types.Color.fromCmyk(
+                    @as(f32, @floatFromInt(res.bytes[off])) / 255.0,
+                    @as(f32, @floatFromInt(res.bytes[off + 1])) / 255.0,
+                    @as(f32, @floatFromInt(res.bytes[off + 2])) / 255.0,
+                    @as(f32, @floatFromInt(res.bytes[off + 3])) / 255.0,
+                ).toGray(),
+                else => 255,
+            };
+            canvas.setPixel(@intCast(px), @intCast(py), g);
+        }
+    }
+}
 
 pub fn readChunk(buf: []const u8, off: usize) PdfError!Chunk {
     if (off > buf.len or buf.len - off < 8) return PdfError.InvalidDjVu;
@@ -154,8 +245,12 @@ fn parseDjvuPage(body: []const u8, chunk_offset: usize, chunk_len: usize) PdfErr
             info.djbz = ch.data;
         } else if (std.mem.eql(u8, &ch.id, "BG44") and info.bg44 == null) {
             info.bg44 = ch.data;
+        } else if (std.mem.eql(u8, &ch.id, "BGjp") and info.bgjp == null) {
+            info.bgjp = ch.data;
         } else if (std.mem.eql(u8, &ch.id, "FG44") and info.fg44 == null) {
             info.fg44 = ch.data;
+        } else if (std.mem.eql(u8, &ch.id, "INCL") and info.incl == null) {
+            info.incl = ch.data;
         } else if (std.mem.eql(u8, &ch.id, "TXTa") and info.txta == null) {
             info.txta = ch.data;
         } else if (std.mem.eql(u8, &ch.id, "TXTz") and info.txtz == null) {
@@ -174,17 +269,17 @@ const ZpCtx = struct {
     prob: u16 = 0x8000, // 16-bit probability of bit=1 in [256, 65280]
 };
 
-const ZpEncoder = struct {
+const ZpEncoder = if (builtin.is_test) struct {
     out: []u8,
     pos: usize = 0,
     low: u64 = 0,
     range: u32 = 0xFFFF_FFFF,
 
-    pub fn init(out: []u8) ZpEncoder {
+    pub fn init(out: []u8) @This() {
         return .{ .out = out };
     }
 
-    pub fn encodeBit(self: *ZpEncoder, bit: u1, ctx: *ZpCtx) PdfError!void {
+    pub fn encodeBit(self: *@This(), bit: u1, ctx: *ZpCtx) PdfError!void {
         if (self.range < 2) self.range = 2;
         const split: u32 = @intCast((@as(u64, self.range) * ctx.prob) >> 16);
         const mid = @max(@as(u32, 1), @min(self.range - 1, split));
@@ -210,12 +305,12 @@ const ZpEncoder = struct {
         }
     }
 
-    pub fn encodeBypass(self: *ZpEncoder, bit: u1) PdfError!void {
+    pub fn encodeBypass(self: *@This(), bit: u1) PdfError!void {
         var flat = ZpCtx{ .prob = 0x8000 };
         try self.encodeBit(bit, &flat);
     }
 
-    pub fn finish(self: *ZpEncoder) PdfError![]u8 {
+    pub fn finish(self: *@This()) PdfError![]u8 {
         for (0..4) |_| {
             if (self.pos >= self.out.len) return PdfError.BufferTooSmall;
             self.out[self.pos] = @truncate(self.low >> 24);
@@ -224,7 +319,7 @@ const ZpEncoder = struct {
         }
         return self.out[0..self.pos];
     }
-};
+} else void;
 
 const ZpDecoder = struct {
     data: []const u8,
@@ -364,14 +459,17 @@ fn bzzDecodeBlock(bwt_mtf: []const u8, primary_idx: usize, out: []u8, scratch: [
     return out[0..n];
 }
 
-// --- JB2 Bi-Level Mask Decoder (Sjbz) ---
-// Supports DjVu JB2 compact symbol dictionary + blit placement onto BandCanvas.
+// --- JB2 Bi-Level Mask Decoder (compact JB2Z stream format) ---
 // Compact stream format:
-//   magic "JB2Z" (4 bytes) + ZP-coded records OR raw "JB2R" records:
+//   magic "JB2Z" (4 bytes) + ZP-coded records:
 //   - Record 0 (StartOfImage): width (u16), height (u16)
-//   - Record 1 (NewMark): w (u16), h (u16), x (u16), y (u16), w*h bits (1=ink)
-//   - Record 9 (Blit): sym_idx (u16), x (u16), y (u16)
+//   - Record 1 (NewMark): w (u12), h (u12), x (u16), y (u16), w*h bits (1=ink)
+//   - Record 2 (NewSymbol): w (u12), h (u12), w*h bits
+//   - Record 3 (DirectBlit): w (u12), h (u12), x (u16), y (u16), w*h bits
+//   - Record 9 (Blit): sym_idx (u12), x (u16), y (u16)
 //   - Record 11 (EndOfData)
+
+const jb2_band_blit_budget: usize = 250_000;
 
 const Jb2Symbol = struct {
     w: u16 = 0,
@@ -401,6 +499,7 @@ pub fn decodeJb2ToBand(
 
     var img_w: u32 = page_w;
     var img_h: u32 = page_h;
+    var blit_budget: usize = jb2_band_blit_budget;
 
     var rec_guard: usize = 0;
     while (rec_guard < 512) : (rec_guard += 1) {
@@ -411,12 +510,14 @@ pub fn decodeJb2ToBand(
             0 => {
                 img_w = @max(1, dec.decodeUint(16));
                 img_h = @max(1, dec.decodeUint(16));
+                if (dec.isTruncated()) return PdfError.InvalidDjVu;
             },
             1, 2, 3 => {
                 const sw: u16 = @intCast(dec.decodeUint(12));
                 const sh: u16 = @intCast(dec.decodeUint(12));
                 const bx: u16 = if (rec_type != 2) @intCast(dec.decodeUint(16)) else 0;
                 const by: u16 = if (rec_type != 2) @intCast(dec.decodeUint(16)) else 0;
+                if (dec.isTruncated()) return PdfError.InvalidDjVu;
                 const total = @as(usize, sw) * sh;
                 if (sw == 0 or sh == 0 or total > 4096) {
                     return PdfError.InvalidDjVu;
@@ -427,24 +528,28 @@ pub fn decodeJb2ToBand(
                 const off: u16 = @intCast(pool_len);
                 for (0..total) |k| {
                     bit_pool[pool_len + k] = dec.decodeBit(&pix_ctx);
+                    if ((k & 0x1F) == 0x1F and dec.isTruncated()) return PdfError.InvalidDjVu;
                 }
+                // Check truncation BEFORE painting any pixels onto the canvas.
+                if (dec.isTruncated()) return PdfError.InvalidDjVu;
                 pool_len += total;
                 if (sym_len < syms.len and rec_type != 3) {
                     syms[sym_len] = .{ .w = sw, .h = sh, .pool_off = off };
                     sym_len += 1;
                 }
                 if (rec_type != 2) {
-                    blitJb2Mask(bit_pool[off .. off + total], sw, sh, bx, by, img_w, img_h, canvas);
+                    try blitJb2Mask(bit_pool[off .. off + total], sw, sh, bx, by, img_w, img_h, canvas, &blit_budget);
                 }
             },
             9 => {
                 const idx = dec.decodeUint(12);
                 const bx: u16 = @intCast(dec.decodeUint(16));
                 const by: u16 = @intCast(dec.decodeUint(16));
+                if (dec.isTruncated()) return PdfError.InvalidDjVu;
                 if (idx >= sym_len) return PdfError.InvalidDjVu;
                 const s = syms[idx];
                 const total = @as(usize, s.w) * s.h;
-                blitJb2Mask(bit_pool[s.pool_off .. s.pool_off + total], s.w, s.h, bx, by, img_w, img_h, canvas);
+                try blitJb2Mask(bit_pool[s.pool_off .. s.pool_off + total], s.w, s.h, bx, by, img_w, img_h, canvas, &blit_budget);
             },
             11 => break,
             else => return PdfError.InvalidDjVu,
@@ -461,7 +566,8 @@ fn blitJb2Mask(
     img_w: u32,
     img_h: u32,
     canvas: *BandCanvas,
-) void {
+    budget: *usize,
+) PdfError!void {
     const sx_scale = @as(f32, @floatFromInt(canvas.width)) / @as(f32, @floatFromInt(@max(1, img_w)));
     const sy_scale = @as(f32, @floatFromInt(canvas.page_height)) / @as(f32, @floatFromInt(@max(1, img_h)));
     const clampI32 = struct {
@@ -490,6 +596,8 @@ fn blitJb2Mask(
             if (bits[y * sw + x] == 0) continue;
             const fpx = @as(f32, @floatFromInt(bx + x)) * sx_scale;
             if (!std.math.isFinite(fpx) or fpx >= canvas_w_f or fpx + @as(f32, @floatFromInt(pw)) <= 0) continue;
+            if (budget.* == 0) return PdfError.LimitExceeded;
+            budget.* -= 1;
             canvas.fillRect(clampI32(fpx), clampI32(fpy), pw, ph, 0);
         }
     }
@@ -559,47 +667,53 @@ fn iw44InverseLift1D(line: []i32, stride: usize) void {
     }
 }
 
-/// Forward 1D lifting step (exact inverse of `iw44InverseLift1D`).
-fn iw44ForwardLift1D(line: []i32, stride: usize) void {
-    const n = line.len;
-    if (n < 2 * stride) return;
-    var i: usize = stride;
-    while (i < n) : (i += 2 * stride) {
-        const e0: i64 = line[i - stride];
-        const e1: i64 = if (i + stride < n) line[i + stride] else e0;
-        const em1: i64 = if (i >= 3 * stride) line[i - 3 * stride] else e0;
-        const e2: i64 = if (i + 3 * stride < n) line[i + 3 * stride] else e1;
-        const delta = (9 * (e0 + e1) - (em1 + e2) + 8) >> 4;
-        line[i] = @intCast(std.math.clamp(@as(i64, line[i]) - delta, std.math.minInt(i32), std.math.maxInt(i32)));
+/// Forward 1D lifting step (exact inverse of `iw44InverseLift1D`, test-only).
+const iw44ForwardLift1D = if (builtin.is_test) struct {
+    fn call(line: []i32, stride: usize) void {
+        const n = line.len;
+        if (n < 2 * stride) return;
+        var i: usize = stride;
+        while (i < n) : (i += 2 * stride) {
+            const e0: i64 = line[i - stride];
+            const e1: i64 = if (i + stride < n) line[i + stride] else e0;
+            const em1: i64 = if (i >= 3 * stride) line[i - 3 * stride] else e0;
+            const e2: i64 = if (i + 3 * stride < n) line[i + 3 * stride] else e1;
+            const delta = (9 * (e0 + e1) - (em1 + e2) + 8) >> 4;
+            line[i] = @intCast(std.math.clamp(@as(i64, line[i]) - delta, std.math.minInt(i32), std.math.maxInt(i32)));
+        }
+        i = 0;
+        while (i < n) : (i += 2 * stride) {
+            const left: i64 = if (i >= stride) line[i - stride] else if (i + stride < n) line[i + stride] else 0;
+            const right: i64 = if (i + stride < n) line[i + stride] else left;
+            const delta = (left + right + 2) >> 2;
+            line[i] = @intCast(std.math.clamp(@as(i64, line[i]) + delta, std.math.minInt(i32), std.math.maxInt(i32)));
+        }
     }
-    i = 0;
-    while (i < n) : (i += 2 * stride) {
-        const left: i64 = if (i >= stride) line[i - stride] else if (i + stride < n) line[i + stride] else 0;
-        const right: i64 = if (i + stride < n) line[i + stride] else left;
-        const delta = (left + right + 2) >> 2;
-        line[i] = @intCast(std.math.clamp(@as(i64, line[i]) + delta, std.math.minInt(i32), std.math.maxInt(i32)));
-    }
-}
+}.call else {};
 
 pub fn decodeIw44ToBand(bg_data: []const u8, canvas: *BandCanvas, scratch: []u8) PdfError!void {
     const hdr = try parseIw44Header(bg_data);
     const payload = bg_data[9..];
     if (payload.len < 4 or !std.mem.eql(u8, payload[0..4], "IW4Z")) return PdfError.UnsupportedFilter;
 
-    // Decode bounded coefficient grid (up to 64x64 low-res wavelet plane) and inverse-lift.
-    const gw: usize = @min(hdr.width, 64);
-    const gh: usize = @min(hdr.height, 64);
+    // Decode bounded coefficient grid (up to 256x256 wavelet plane, sized by caller scratch) and inverse-lift.
+    const gw: usize = @min(hdr.width, 256);
+    const gh: usize = @min(hdr.height, 256);
     const total = gw * gh;
     if (payload.len < 4 + total * 2) return PdfError.InvalidDjVu;
 
     var work = scratch;
     const coeffs = try carveAlignedSlice(i32, &work, total);
+    var small_col: [64]i32 = undefined;
+    const col_buf: []i32 = if (gh <= small_col.len)
+        small_col[0..gh]
+    else
+        try carveAlignedSlice(i32, &work, gh);
     for (0..total) |k| {
         coeffs[k] = std.mem.readInt(i16, payload[4 + k * 2 ..][0..2], .big);
     }
 
     // Multi-level 2D inverse lifting (levels: stride 4 -> 2 -> 1).
-    var col_buf: [64]i32 = undefined;
     var scale: usize = 4;
     while (scale >= 1) : (scale >>= 1) {
         // Horizontal pass on every row spaced by `scale`
@@ -637,25 +751,29 @@ pub fn decodeIw44ToBand(bg_data: []const u8, canvas: *BandCanvas, scratch: []u8)
     }
 }
 
-fn appendChunk(buf: []u8, pos: *usize, id: *const [4]u8, payload: []const u8) !void {
-    if (pos.* > buf.len or buf.len - pos.* < 9 or payload.len > buf.len - pos.* - 9) return error.BufferTooSmall;
-    @memcpy(buf[pos.* .. pos.* + 4], id);
-    std.mem.writeInt(u32, buf[pos.* + 4 ..][0..4], @intCast(payload.len), .big);
-    @memcpy(buf[pos.* + 8 .. pos.* + 8 + payload.len], payload);
-    pos.* += 8 + payload.len;
-    if ((payload.len & 1) != 0) {
-        buf[pos.*] = 0;
-        pos.* += 1;
+const appendChunk = if (builtin.is_test) struct {
+    fn call(buf: []u8, pos: *usize, id: *const [4]u8, payload: []const u8) !void {
+        if (pos.* > buf.len or buf.len - pos.* < 9 or payload.len > buf.len - pos.* - 9) return error.BufferTooSmall;
+        @memcpy(buf[pos.* .. pos.* + 4], id);
+        std.mem.writeInt(u32, buf[pos.* + 4 ..][0..4], @intCast(payload.len), .big);
+        @memcpy(buf[pos.* + 8 .. pos.* + 8 + payload.len], payload);
+        pos.* += 8 + payload.len;
+        if ((payload.len & 1) != 0) {
+            buf[pos.*] = 0;
+            pos.* += 1;
+        }
     }
-}
+}.call else {};
 
-fn encodeUint(enc: *ZpEncoder, val: u32, bits: u5) !void {
-    var i: u5 = bits;
-    while (i > 0) {
-        i -= 1;
-        try enc.encodeBypass(@intCast((val >> i) & 1));
+const encodeUint = if (builtin.is_test) struct {
+    fn call(enc: *ZpEncoder, val: u32, bits: u5) !void {
+        var i: u5 = bits;
+        while (i > 0) {
+            i -= 1;
+            try enc.encodeBypass(@intCast((val >> i) & 1));
+        }
     }
-}
+}.call else {};
 
 test "ZP adaptive coder, BZZ inverse BWT+MTF, and IW44 lifting round-trip" {
     // 1. ZP-coder round-trip

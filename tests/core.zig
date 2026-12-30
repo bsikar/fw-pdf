@@ -8,6 +8,7 @@ const std = @import("std");
 const testing = std.testing;
 const pdf = @import("fw_pdf");
 const builder = @import("pdf_builder.zig");
+const helpers = @import("test_helpers.zig");
 
 test "lexer handles literal strings, hex strings, escaped names, dicts, refs" {
     var lex = pdf.lexer.Lexer.init("<< /Key#20Name (Hello (World)\\n\\101) /Hex <48 69 4> /Ref 12 0 R /Arr [1 -2.5 true null] >>");
@@ -76,7 +77,7 @@ test "PDF 1.5 XRef stream with PNG Up predictor and ObjStm compressed objects" {
     const objstm_raw = objstm_plain[0 .. obj3_pos + obj3_str.len];
 
     var objstm_zlib: [512]u8 = undefined;
-    const objstm_comp = try pdf.flate.zlibCompressStored(objstm_raw, &objstm_zlib);
+    const objstm_comp = try helpers.zlibCompressStored(objstm_raw, &objstm_zlib);
     var extra_dict: [128]u8 = undefined;
     const dstr = try std.fmt.bufPrint(&extra_dict, "/Type /ObjStm /N 2 /First {d} /Filter /FlateDecode", .{first_off});
     try b.addStreamObject(1, dstr, objstm_comp);
@@ -104,7 +105,7 @@ test "PDF 1.5 XRef stream with PNG Up predictor and ObjStm compressed objects" {
         }
     }
     var xref_zlib: [256]u8 = undefined;
-    const xref_comp = try pdf.flate.zlibCompressStored(&png_rows, &xref_zlib);
+    const xref_comp = try helpers.zlibCompressStored(&png_rows, &xref_zlib);
     try b.addStreamObject(
         5,
         "/Type /XRef /Size 6 /Root 2 0 R /W [1 2 1] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 4 >>",
@@ -234,7 +235,7 @@ test "Standard Security Handler RC4-128, AES-128, and AES-256 (R5 & R6)" {
     const iv: [16]u8 = @splat(1);
     var ct_buf: [128]u8 = undefined;
     var pt_buf: [128]u8 = undefined;
-    const ct = try pdf.security.aes128CbcEncryptPkcs7(obj_key, iv, "Confidential PDF Text", &ct_buf);
+    const ct = try helpers.aes128CbcEncryptPkcs7(obj_key, iv, "Confidential PDF Text", &ct_buf);
     const pt = try sec4.decryptStream(7, 0, ct, &pt_buf);
     try testing.expectEqualStrings("Confidential PDF Text", pt);
 
@@ -249,7 +250,7 @@ test "Standard Security Handler RC4-128, AES-128, and AES-256 (R5 & R6)" {
     @memcpy(u_buf48[32..40], &val_salt);
     @memcpy(u_buf48[40..48], &key_salt);
     var ue32: [32]u8 = undefined;
-    _ = try pdf.security.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue32);
+    _ = try helpers.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue32);
 
     var u48_hex: [96]u8 = undefined;
     var ue_hex: [64]u8 = undefined;
@@ -267,7 +268,7 @@ test "Standard Security Handler RC4-128, AES-128, and AES-256 (R5 & R6)" {
     try testing.expectError(pdf.PdfError.InvalidPassword, sec6.authenticateUser("not-empty"));
     try sec6.authenticateUser("");
 
-    const ct256 = try pdf.security.aes256CbcEncryptPkcs7(file_key32, iv, "PDF 2.0 AES-256 Stream!", &ct_buf);
+    const ct256 = try helpers.aes256CbcEncryptPkcs7(file_key32, iv, "PDF 2.0 AES-256 Stream!", &ct_buf);
     const pt256 = try sec6.decryptStream(3, 0, ct256, &pt_buf);
     try testing.expectEqualStrings("PDF 2.0 AES-256 Stream!", pt256);
 }
@@ -304,14 +305,60 @@ test "FlateDecode dynamic Huffman with LZ77 overlapping run-length match" {
     try testing.expectEqualStrings("fw_pdf pure-Zig zero-heap FlateDecode dynamic Huffman verification: 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz !@#$%^&*()-_=+[]{}|;:',.<>?/ The quick brown fox jumps over the lazy dog while Cortex-M85 renders e-ink PDF bands smoothly. The quick brown fox jumps over the lazy dog while Cortex-M85 renders e-ink PDF bands smoothly.", dec2);
 }
 
-test "LZWDecode EarlyChange=0 mode" {
-    // Clear(256), 'X'(88), 'Y'(89), 258("XY"), EOD(257)
-    // 256=100000000, 88=001011000, 89=001011001, 258=100000010, 257=100000001
-    // Bytes: 10000000 00010110 00001011 00110000 00101000 00001000
-    const lzw_in = [_]u8{ 0x80, 0x16, 0x0B, 0x30, 0x28, 0x08 };
-    var out: [32]u8 = undefined;
-    const dec = try pdf.filters.decodeLzw(&lzw_in, false, &out);
-    try testing.expectEqualStrings("XYXY", dec);
+test "LZWDecode EarlyChange=0 vs EarlyChange=1 across 511/512 bit-width boundary" {
+    // Emit 255 dictionary entries (Clear + 256 literal codes = next_code reaches 512)
+    // so EarlyChange=1 switches from 9-bit to 10-bit at next_code==511 whereas
+    // EarlyChange=0 switches at next_code==512.
+    const BitWriter = struct {
+        buf: [512]u8 = @splat(0),
+        bit_pos: usize = 0,
+        fn write(self: *@This(), code: u16, width: u5) void {
+            var i: u5 = width;
+            while (i > 0) {
+                i -= 1;
+                const bit: u8 = @intCast((code >> @intCast(i)) & 1);
+                if (bit == 1) {
+                    self.buf[self.bit_pos / 8] |= @as(u8, 1) << @intCast(7 - (self.bit_pos % 8));
+                }
+                self.bit_pos += 1;
+            }
+        }
+        fn bytes(self: *const @This()) []const u8 {
+            return self.buf[0 .. (self.bit_pos + 7) / 8];
+        }
+    };
+
+    var bw0 = BitWriter{};
+    var bw1 = BitWriter{};
+    bw0.write(256, 9); // Clear
+    bw1.write(256, 9); // Clear
+    var expected: [260]u8 = undefined;
+    var next_code: u16 = 258;
+    var width0: u5 = 9;
+    var width1: u5 = 9;
+    for (0..260) |idx| {
+        const ch: u8 = @intCast(idx % 251);
+        expected[idx] = ch;
+        bw0.write(ch, width0);
+        bw1.write(ch, width1);
+        if (idx > 0) {
+            next_code += 1;
+            if (next_code == 512) width0 = 10; // EarlyChange=0 switches at 512
+            if (next_code == 511) width1 = 10; // EarlyChange=1 switches at 511
+        }
+    }
+    bw0.write(257, width0); // EOD
+    bw1.write(257, width1); // EOD
+
+    var out0: [512]u8 = undefined;
+    var out1: [512]u8 = undefined;
+    const dec0 = try pdf.filters.decodeLzw(bw0.bytes(), false, &out0);
+    const dec1 = try pdf.filters.decodeLzw(bw1.bytes(), true, &out1);
+    try testing.expectEqualSlices(u8, &expected, dec0);
+    try testing.expectEqualSlices(u8, &expected, dec1);
+    // Cross-mode decode must diverge (proving the 511/512 transition was actually exercised!).
+    const wrong = pdf.filters.decodeLzw(bw0.bytes(), true, &out1) catch &.{};
+    try testing.expect(!std.mem.eql(u8, &expected, wrong));
 }
 
 test "PNG Average and Up predictors round-trip" {
@@ -410,7 +457,7 @@ test "AES-256 R=5 PDF 1.7 Extension 3 authentication and decryption" {
     @memcpy(u_buf[32..40], &val_salt);
     @memcpy(u_buf[40..48], &key_salt);
     var ue: [32]u8 = undefined;
-    _ = try pdf.security.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue);
+    _ = try helpers.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue);
 
     const o_val: [48]u8 = @splat(0x99);
     var o_hex: [96]u8 = undefined;
@@ -433,7 +480,7 @@ test "AES-256 R=5 PDF 1.7 Extension 3 authentication and decryption" {
 
     var ct_buf: [128]u8 = undefined;
     var pt_buf: [128]u8 = undefined;
-    const ct = try pdf.security.aes256CbcEncryptPkcs7(file_key32, @splat(7), "AES-256 R=5 OK", &ct_buf);
+    const ct = try helpers.aes256CbcEncryptPkcs7(file_key32, @splat(7), "AES-256 R=5 OK", &ct_buf);
     const pt = try sec5.decryptString(1, 0, ct, &pt_buf);
     try testing.expectEqualStrings("AES-256 R=5 OK", pt);
 }
@@ -534,7 +581,7 @@ test "Document.authenticate validates password for R4 AES-128, R6 AES-256, and u
         var obj_key: [16]u8 = undefined;
         _ = pdf.security.deriveObjectKey(&key16, 4, 0, true, &obj_key);
         var enc_buf: [128]u8 = undefined;
-        const enc_stream = try pdf.security.aes128CbcEncryptPkcs7(obj_key, @splat(0x22), plain_stream, &enc_buf);
+        const enc_stream = try helpers.aes128CbcEncryptPkcs7(obj_key, @splat(0x22), plain_stream, &enc_buf);
 
         var o_hex: [64]u8 = undefined;
         var u_hex: [64]u8 = undefined;
@@ -591,11 +638,11 @@ test "Document.authenticate validates password for R4 AES-128, R6 AES-256, and u
         @memcpy(u_buf48[32..40], &val_salt);
         @memcpy(u_buf48[40..48], &key_salt);
         var ue32: [32]u8 = undefined;
-        _ = try pdf.security.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue32);
+        _ = try helpers.aes256CbcEncryptRaw(key_hash, @splat(0), &file_key32, &ue32);
 
         const plain_stream = "BT /F1 12 Tf 10 50 Td (R6 Unlocked) Tj ET";
         var enc_buf: [128]u8 = undefined;
-        const enc_stream = try pdf.security.aes256CbcEncryptPkcs7(file_key32, @splat(0x33), plain_stream, &enc_buf);
+        const enc_stream = try helpers.aes256CbcEncryptPkcs7(file_key32, @splat(0x33), plain_stream, &enc_buf);
 
         const o_val: [48]u8 = @splat(0x66);
         var o_hex: [96]u8 = undefined;
@@ -945,7 +992,7 @@ test "non-ascending XRef stream Index subsections sort and keep first-seen" {
     };
     const raw_bytes = std.mem.asBytes(&rows);
     var xref_zlib: [256]u8 = undefined;
-    const xref_comp = try pdf.flate.zlibCompressStored(raw_bytes, &xref_zlib);
+    const xref_comp = try helpers.zlibCompressStored(raw_bytes, &xref_zlib);
 
     try b.addStreamObject(
         30,
@@ -1093,7 +1140,7 @@ test "indirect /Length, /Filter, /DecodeParms and rejection of nested ObjStm or 
     {
         const payload = "prefix endstream suffix";
         var comp_buf: [128]u8 = undefined;
-        const comp = try pdf.flate.zlibCompressStored(payload, &comp_buf);
+        const comp = try helpers.zlibCompressStored(payload, &comp_buf);
 
         var pdf_buf: [4096]u8 = undefined;
         var b = try builder.Builder.init(&pdf_buf, "1.7");
@@ -1101,7 +1148,7 @@ test "indirect /Length, /Filter, /DecodeParms and rejection of nested ObjStm or 
         try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
         try b.addObject(3, try std.fmt.bufPrint(&comp_buf, "{d}", .{comp.len})); // indirect /Length
         // Recompute comp since we reused comp_buf
-        const comp2 = try pdf.flate.zlibCompressStored(payload, &comp_buf);
+        const comp2 = try helpers.zlibCompressStored(payload, &comp_buf);
         try b.addObject(4, "/FlateDecode");
         try b.addObject(5, "<< /Predictor 1 >>");
         b.offsets[6] = b.pos;
@@ -1258,7 +1305,7 @@ test "security: EncryptMetadata=false, default Identity StmF/StrF, 0B AES, >512B
     var obj_key: [16]u8 = undefined;
     _ = pdf.security.deriveObjectKey(&key16, 9, 0, true, &obj_key);
     var ct_long: [700]u8 = undefined;
-    const ct = try pdf.security.aes128CbcEncryptPkcs7(obj_key, @splat(9), &long_plain, &ct_long);
+    const ct = try helpers.aes128CbcEncryptPkcs7(obj_key, @splat(9), &long_plain, &ct_long);
     var hex_ct: [1400]u8 = undefined;
     const hex_s = try builder.hexEncode(ct, &hex_ct);
     var out_long: [700]u8 = undefined;
@@ -1270,7 +1317,7 @@ test "flate rejects FDICT, bad zlib headers, and corrupted Adler-32 trailers" {
     var out: [64]u8 = undefined;
     // Valid stored zlib then corrupt Adler-32 trailer byte
     var zbuf: [64]u8 = undefined;
-    const valid_z = try pdf.flate.zlibCompressStored("checksum test", &zbuf);
+    const valid_z = try helpers.zlibCompressStored("checksum test", &zbuf);
     var bad_z: [64]u8 = undefined;
     @memcpy(bad_z[0..valid_z.len], valid_z);
     bad_z[valid_z.len - 1] ^= 0x01;
@@ -1419,4 +1466,209 @@ test "DCT rejects truncated scan, duplicate component IDs, and handles Adobe APP
     try testing.expectEqual(@as(u8, 130), res.bytes[0]);
     try testing.expectEqual(@as(u8, 128), res.bytes[1]);
     try testing.expectEqual(@as(u8, 128), res.bytes[2]);
+}
+
+test "loadClassicXref rejects truncated 1M count immediately without CPU amplification" {
+    const hostile = "%PDF-1.7\nxref\n0 1000000\nstartxref\n9\n%%EOF\n";
+    var entries: [16]pdf.XrefEntry = undefined;
+    var scratch: [1024]u8 = undefined;
+    try testing.expectError(pdf.PdfError.InvalidXref, pdf.Document.open(hostile, &entries, &scratch));
+}
+
+test "ObjStm self-referential /Filter propagates recursion depth and returns CycleDetected" {
+    var pdf_buf: [4096]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.7");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+    // ObjStm (obj 3) declares /Filter 4 0 R, while obj 4 is compressed inside ObjStm 3!
+    try b.addStreamObject(3, "/Type /ObjStm /N 1 /First 4 /Filter 4 0 R", "4 0 /FlateDecode");
+
+    // Build XRef stream marking obj 4 as compressed inside obj 3 index 0.
+    const xref_off = b.pos;
+    var xrows: [5 * 6]u8 = @splat(0);
+    // Entry 0: free
+    xrows[0] = 0;
+    // Entries 1..3: in-use
+    for (1..4) |num| {
+        xrows[num * 6 + 0] = 1;
+        std.mem.writeInt(u32, xrows[num * 6 + 1 ..][0..4], @intCast(b.offsets[num]), .big);
+    }
+    // Entry 4: compressed in obj 3, index 0
+    xrows[4 * 6 + 0] = 2;
+    std.mem.writeInt(u32, xrows[4 * 6 + 1 ..][0..4], 3, .big);
+    xrows[4 * 6 + 5] = 0;
+
+    try b.addStreamObject(5, "/Type /XRef /Size 5 /W [1 4 1] /Root 1 0 R", &xrows);
+    try b.writeFmt("startxref\n{d}\n%%EOF\n", .{xref_off});
+
+    var entries: [16]pdf.XrefEntry = undefined;
+    var scratch: [8192]u8 = undefined;
+    const doc = try pdf.Document.open(b.bytes(), &entries, &scratch);
+    try testing.expectError(pdf.PdfError.CycleDetected, doc.resolveObjNoDecrypt(.{ .num = 4, .gen = 0 }, &scratch));
+}
+
+test "malformed or free /Encrypt trailer entry fails closed with UnsupportedEncryption" {
+    // 1. /Encrypt points to a .free entry
+    {
+        var pdf_buf: [2048]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "1.7");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        const xref_pos = b.pos;
+        try b.writeFmt("xref\n0 4\n0000000000 65535 f \n{d:0>10} 00000 n \n{d:0>10} 00000 n \n0000000000 00000 f \n", .{
+            b.offsets[1], b.offsets[2],
+        });
+        try b.writeFmt("trailer\n<< /Size 4 /Root 1 0 R /Encrypt 3 0 R >>\nstartxref\n{d}\n%%EOF\n", .{xref_pos});
+
+        var entries: [16]pdf.XrefEntry = undefined;
+        var scratch: [2048]u8 = undefined;
+        try testing.expectError(pdf.PdfError.UnsupportedEncryption, pdf.Document.open(b.bytes(), &entries, &scratch));
+    }
+    // 2. /Encrypt is a malformed integer token
+    {
+        var pdf_buf: [2048]u8 = undefined;
+        var b = try builder.Builder.init(&pdf_buf, "1.7");
+        try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+        _ = try b.finishClassicXref(1, "/Encrypt 42");
+        var entries: [16]pdf.XrefEntry = undefined;
+        var scratch: [2048]u8 = undefined;
+        try testing.expectError(pdf.PdfError.UnsupportedEncryption, pdf.Document.open(b.bytes(), &entries, &scratch));
+    }
+}
+
+test "SeekReader, CachedSeekReader, Document.openReader, and scanXrefCount" {
+    var pdf_buf: [4096]u8 = undefined;
+    const raw = try builder.buildSampleMultiPagePdf(&pdf_buf);
+
+    const est = try pdf.scanXrefCount(raw);
+    try testing.expect(est >= 5);
+
+    var sr = pdf.SliceReader{ .data = raw };
+    var cache_buf: [8192]u8 = undefined;
+    var cached = pdf.CachedSeekReader.init(sr.reader(), &cache_buf);
+
+    var entries: [64]pdf.XrefEntry = undefined;
+    var scratch: [8192]u8 = undefined;
+    const doc = try pdf.Document.openReader(cached.reader(), &entries, &scratch);
+    var pgs: [8]pdf.PageInfo = undefined;
+    const plist = try pdf.pages.collectPages(&doc, &pgs, &scratch);
+    try testing.expectEqual(@as(usize, 2), plist.len);
+
+    var content_buf: [2048]u8 = undefined;
+    const strm = try pdf.pages.loadPageContents(&doc, plist[0], &content_buf, &scratch);
+    try testing.expect(strm.len > 0);
+}
+
+test "R=3 RC4-128 encrypted PDF authentication and openWithPassword" {
+    const file_id = "ID_RC4_128_TEST!";
+    const o_val: [32]u8 = @splat(0x55);
+    const p_val: i32 = -4;
+    var file_key: [16]u8 = undefined;
+    pdf.security.deriveFileKeyR2to4("secret", &o_val, p_val, file_id, 3, 16, true, &file_key);
+
+    // Compute R=3 U value: MD5(padding || file_id) encrypted 20 rounds with key ^ round.
+    var md5 = std.crypto.hash.Md5.init(.{});
+    md5.update(&pdf.security.pdf_padding);
+    md5.update(file_id);
+    var cur: [16]u8 = undefined;
+    md5.final(&cur);
+    var tmp_key: [16]u8 = undefined;
+    for (0..20) |round| {
+        for (0..16) |i| tmp_key[i] = file_key[i] ^ @as(u8, @intCast(round));
+        var next: [16]u8 = undefined;
+        pdf.security.rc4Apply(&tmp_key, &cur, &next);
+        cur = next;
+    }
+    var u_val: [32]u8 = @splat(0);
+    @memcpy(u_val[0..16], &cur);
+
+    var dict_buf: [512]u8 = undefined;
+    var pos: usize = 0;
+    const pfx = "<< /Filter /Standard /V 2 /R 3 /Length 128 /P -4 /O <";
+    @memcpy(dict_buf[pos .. pos + pfx.len], pfx);
+    pos += pfx.len;
+    for (o_val) |b| {
+        const s = std.fmt.bufPrint(dict_buf[pos..], "{X:0>2}", .{b}) catch unreachable;
+        pos += s.len;
+    }
+    const mid = "> /U <";
+    @memcpy(dict_buf[pos .. pos + mid.len], mid);
+    pos += mid.len;
+    for (u_val) |b| {
+        const s = std.fmt.bufPrint(dict_buf[pos..], "{X:0>2}", .{b}) catch unreachable;
+        pos += s.len;
+    }
+    const sfx = "> >>";
+    @memcpy(dict_buf[pos .. pos + sfx.len], sfx);
+    pos += sfx.len;
+
+    var pdf_buf: [4096]u8 = undefined;
+    var b = try builder.Builder.init(&pdf_buf, "1.4");
+    try b.addObject(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    try b.addObject(2, "<< /Type /Pages /Kids [] /Count 0 >>");
+    try b.addObject(3, dict_buf[0..pos]);
+    _ = try b.finishClassicXref(1, "/Encrypt 3 0 R /ID [(ID_RC4_128_TEST!) (ID_RC4_128_TEST!)]");
+
+    var entries: [16]pdf.XrefEntry = undefined;
+    var scratch: [2048]u8 = undefined;
+    try testing.expectError(pdf.PdfError.PasswordRequired, pdf.Document.openWithPassword(b.bytes(), &entries, &scratch, ""));
+    try testing.expectError(pdf.PdfError.InvalidPassword, pdf.Document.openWithPassword(b.bytes(), &entries, &scratch, "wrong"));
+    const doc = try pdf.Document.openWithPassword(b.bytes(), &entries, &scratch, "secret");
+    try testing.expect(doc.isEncrypted() and doc.isAuthenticated() and !doc.requiresPassword());
+}
+
+test "dct.probe, progressive SOF2 JPEG DC scan, and DRI/AC baseline decode" {
+    const q: [64]u8 = @splat(16);
+    const prog_jpg = [_]u8{
+        0xFF, 0xD8,
+        0xFF, 0xDB,
+        0x00, 0x43,
+        0x00,
+    } ++ q ++ [_]u8{
+        // SOF2 (Progressive) 8x8 1-comp grayscale
+        0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        // DHT DC0: '0' -> cat 0, '10' -> cat 2
+        0xFF, 0xC4, 0x00, 0x15, 0x00, 1,    1,    0,    0,    0,    0,    0,    0,
+        0,    0,    0,    0,    0,    0,    0,    0,    0x00, 0x02,
+        // SOS: 1 comp, Ss=0, Se=0, Ah=0, Al=0
+        0xFF, 0xDA, 0x00,
+        0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        // DC cat=2 ('10') + bits '11' (+3 * 16 = 48 -> * 0.125 + 128 = 134)
+        0xB0, 0xFF, 0xD9,
+    };
+    const info = try pdf.dct.probe(&prog_jpg);
+    try testing.expectEqual(@as(u16, 8), info.width);
+    try testing.expectEqual(@as(u16, 8), info.height);
+    try testing.expectEqual(@as(u8, 1), info.components);
+
+    var out: [64]u8 = undefined;
+    const res = try pdf.dct.decodeBaseline(&prog_jpg, &out);
+    try testing.expectEqual(@as(u8, 134), res.bytes[0]);
+    try testing.expectEqual(@as(u8, 134), res.bytes[63]);
+}
+
+test "types helpers: Matrix.rotateDegrees, Rect.unionWith, BandCanvas.blendPixel, FixedBuf, drawHLine" {
+    const r90 = pdf.Matrix.rotateDegrees(90);
+    const pt = r90.transformPoint(.{ .x = 10, .y = 0 });
+    try testing.expectApproxEqAbs(@as(f32, 0.0), pt.x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 10.0), pt.y, 0.01);
+
+    const u = (pdf.Rect{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 10 }).unionWith(.{ .x0 = 5, .y0 = 5, .x1 = 20, .y1 = 15 });
+    try testing.expectApproxEqAbs(@as(f32, 20.0), u.x1, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 15.0), u.y1, 0.01);
+
+    var fb = pdf.FixedBuf(8){};
+    try fb.append('A');
+    try fb.append('B');
+    fb.sliceMut()[1] = 'Z';
+    try testing.expectEqualStrings("AZ", fb.slice());
+
+    var px: [16 * 4]u8 = undefined;
+    var canvas = try pdf.BandCanvas.init(&px, 16, 0, 4, 4);
+    canvas.clear(200);
+    canvas.blendPixel(2, 1, 0, 128);
+    try testing.expect(canvas.getPixel(2, 1) < 120 and canvas.getPixel(2, 1) > 80);
+    canvas.drawHLine(0, std.math.maxInt(i32), 2, 0, 128);
+    try testing.expect(canvas.getPixel(15, 2) < 120);
 }
