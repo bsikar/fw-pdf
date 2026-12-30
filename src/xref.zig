@@ -34,6 +34,8 @@ pub const DefaultXrefStorage = [1024]XrefEntry;
 
 pub const Document = struct {
     data: []const u8,
+    reader: ?types.SeekReader = null,
+    file_len: u64 = 0,
     header_offset: usize = 0,
     version: PdfVersion = .{},
     entries: []XrefEntry,
@@ -42,6 +44,9 @@ pub const Document = struct {
     info_ref: ?lexer.ObjRef = null,
     encrypt_ref: ?lexer.ObjRef = null,
     encrypt_dict: ?[]const u8 = null,
+    encrypt_dict_storage: [512]u8 = @splat(0),
+    encrypt_dict_storage_len: usize = 0,
+    has_encrypt_entry: bool = false,
     file_id: [64]u8 = @splat(0),
     file_id_len: usize = 0,
     update_count: u8 = 0,
@@ -51,16 +56,64 @@ pub const Document = struct {
         const hdr = try parseHeaderWithOffset(data);
         var doc = Document{
             .data = data,
+            .file_len = data.len,
             .header_offset = hdr.offset,
             .version = hdr.version,
             .entries = entries_buf,
         };
+        try doc.loadAllXrefs(try findStartXref(data), scratch);
+        try doc.initSecurity(scratch);
+        return doc;
+    }
 
-        const start_xref = try findStartXref(data);
+    /// Opens a PDF from a seekable random-access `SeekReader` without loading
+    /// the whole file into RAM. Uses caller `scratch` for bounded window reads.
+    pub fn openReader(reader: types.SeekReader, entries_buf: []XrefEntry, scratch: []u8) PdfError!Document {
+        var hdr_buf: [1024]u8 = undefined;
+        const hdr_n = try reader.readAt(0, &hdr_buf);
+        const hdr = try parseHeaderWithOffset(hdr_buf[0..hdr_n]);
+
+        const tail_len: usize = @intCast(@min(reader.size, @as(u64, 2048)));
+        var tail_buf: [2048]u8 = undefined;
+        const tail_off = reader.size - tail_len;
+        const tail_n = try reader.readAt(tail_off, tail_buf[0..tail_len]);
+        const start_xref = try findStartXref(tail_buf[0..tail_n]);
+
+        var doc = Document{
+            .data = &.{},
+            .reader = reader,
+            .file_len = reader.size,
+            .header_offset = hdr.offset,
+            .version = hdr.version,
+            .entries = entries_buf,
+        };
+        try doc.loadAllXrefs(start_xref, scratch);
+        try doc.initSecurity(scratch);
+        return doc;
+    }
+
+    /// Opens a PDF and authenticates with `password` (returns `PdfError.PasswordRequired`
+    /// if the PDF requires a non-empty password and `password` is empty, or
+    /// `PdfError.InvalidPassword` on wrong password).
+    pub fn openWithPassword(
+        data: []const u8,
+        entries_buf: []XrefEntry,
+        scratch: []u8,
+        password: []const u8,
+    ) PdfError!Document {
+        var doc = try open(data, entries_buf, scratch);
+        if (doc.requiresPassword()) {
+            if (password.len == 0) return PdfError.PasswordRequired;
+            try doc.authenticate(password);
+        }
+        return doc;
+    }
+
+    fn loadAllXrefs(doc: *Document, start_xref: u64, scratch: []u8) PdfError!void {
         var visited: [32]u64 = undefined;
         var visited_cnt: usize = 0;
 
-        var loader = XrefLoader{ .doc = &doc };
+        var loader = XrefLoader{ .doc = doc };
         var cur_off: ?u64 = start_xref;
         while (cur_off) |off| {
             if (visited_cnt >= visited.len) return PdfError.CycleDetected;
@@ -74,22 +127,36 @@ pub const Document = struct {
         }
 
         if (doc.root_ref == null) return PdfError.InvalidXref;
+    }
 
+    fn initSecurity(doc: *Document, scratch: []u8) PdfError!void {
         // Initialize security handler if /Encrypt is present (try empty user password).
-        // Per ISO 32000 §7.5.7, /Encrypt shall not be stored in an ObjStm (and doing
-        // so would leave `doc.encrypt_dict` pointing into caller's ephemeral `scratch`).
+        // Per ISO 32000 §7.5.7, /Encrypt shall not be stored in an ObjStm, and any
+        // malformed, free, or non-dictionary /Encrypt entry must fail closed.
         if (doc.encrypt_ref) |eref| {
-            const e_entry = doc.findEntry(eref.num) orelse return PdfError.ObjectNotFound;
-            if (e_entry.kind == .compressed) return PdfError.UnsupportedEncryption;
+            const e_entry = doc.findEntry(eref.num) orelse return PdfError.UnsupportedEncryption;
+            if (e_entry.kind != .in_use) return PdfError.UnsupportedEncryption;
             const eval = try doc.resolveObjNoDecrypt(eref, scratch);
-            if (eval.asDict()) |ed| doc.encrypt_dict = ed;
+            const ed = eval.asDict() orelse return PdfError.UnsupportedEncryption;
+            if (doc.reader != null) {
+                if (ed.len > doc.encrypt_dict_storage.len) return PdfError.BufferTooSmall;
+                @memcpy(doc.encrypt_dict_storage[0..ed.len], ed);
+                doc.encrypt_dict_storage_len = ed.len;
+                doc.encrypt_dict = doc.encrypt_dict_storage[0..ed.len];
+            } else {
+                doc.encrypt_dict = ed;
+            }
+        } else if (doc.encrypt_dict_storage_len > 0) {
+            doc.encrypt_dict = doc.encrypt_dict_storage[0..doc.encrypt_dict_storage_len];
+        }
+        if (doc.has_encrypt_entry and doc.encrypt_dict == null) {
+            return PdfError.UnsupportedEncryption;
         }
         if (doc.encrypt_dict) |ed| {
             var handler = try security.SecurityHandler.parseEncryptDict(ed, doc.file_id[0..doc.file_id_len]);
             handler.authenticateUser("") catch |err| if (err != PdfError.InvalidPassword) return err;
             doc.sec = handler;
         }
-        return doc;
     }
 
     pub fn authenticate(self: *Document, password: []const u8) PdfError!void {
@@ -107,8 +174,18 @@ pub const Document = struct {
         return true;
     }
 
+    pub fn requiresPassword(self: *const Document) bool {
+        return self.isEncrypted() and !self.isAuthenticated();
+    }
+
     pub fn findEntry(self: *const Document, obj_num: u32) ?XrefEntry {
         return findInSorted(self.entries[0..self.entry_count], obj_num);
+    }
+
+    fn fileOffsetU64(self: *const Document, raw_off: u64) PdfError!u64 {
+        const abs = std.math.add(u64, @as(u64, self.header_offset), raw_off) catch return PdfError.InvalidXref;
+        if (abs >= self.file_len) return PdfError.InvalidXref;
+        return abs;
     }
 
     fn fileOffset(self: *const Document, raw_off: u64) PdfError!usize {
@@ -119,18 +196,41 @@ pub const Document = struct {
     }
 
     fn loadXrefAt(self: *Document, loader: *XrefLoader, offset: u64, scratch: []u8) PdfError!?u64 {
+        if (self.reader) |rdr| {
+            const abs_off = try self.fileOffsetU64(offset);
+            if (scratch.len < 512) return PdfError.BufferTooSmall;
+            const win_cap = scratch.len / 2;
+            const read_n = try rdr.readAt(abs_off, scratch[0..win_cap]);
+            if (read_n == 0) return PdfError.InvalidXref;
+            const win = scratch[0..read_n];
+            const sub_scratch = scratch[win_cap..];
+            var lex = lexer.Lexer.init(win);
+            lex.skipWhitespaceAndComments();
+            if (lex.pos >= win.len) return PdfError.InvalidXref;
+            if (lex.pos + 4 <= win.len and std.mem.eql(u8, win[lex.pos .. lex.pos + 4], "xref")) {
+                return self.loadClassicXrefInSlice(win, loader, &lex, sub_scratch);
+            }
+            return self.loadXrefStreamFromSlice(win, 0, loader, sub_scratch);
+        }
+
         const abs_off = try self.fileOffset(offset);
         var lex = lexer.Lexer.initAt(self.data, abs_off);
         lex.skipWhitespaceAndComments();
         if (lex.pos >= self.data.len) return PdfError.InvalidXref;
 
         if (lex.pos + 4 <= self.data.len and std.mem.eql(u8, self.data[lex.pos .. lex.pos + 4], "xref")) {
-            return self.loadClassicXref(loader, &lex, scratch);
+            return self.loadClassicXrefInSlice(self.data, loader, &lex, scratch);
         }
-        return self.loadXrefStream(loader, abs_off, scratch);
+        return self.loadXrefStreamFromSlice(self.data, abs_off, loader, scratch);
     }
 
-    fn loadClassicXref(self: *Document, loader: *XrefLoader, lex: *lexer.Lexer, scratch: []u8) PdfError!?u64 {
+    fn loadClassicXrefInSlice(
+        self: *Document,
+        buf: []const u8,
+        loader: *XrefLoader,
+        lex: *lexer.Lexer,
+        scratch: []u8,
+    ) PdfError!?u64 {
         const kw = try lex.nextToken();
         if (kw != .keyword or !std.mem.eql(u8, kw.keyword, "xref")) return PdfError.InvalidXref;
 
@@ -140,8 +240,8 @@ pub const Document = struct {
         const subsections_start = lex.pos;
         while (true) {
             lex.skipWhitespaceAndComments();
-            if (lex.pos >= self.data.len) return PdfError.InvalidXref;
-            if (lex.pos + 7 <= self.data.len and std.mem.eql(u8, self.data[lex.pos .. lex.pos + 7], "trailer")) {
+            if (lex.pos >= buf.len) return PdfError.InvalidXref;
+            if (lex.pos + 7 <= buf.len and std.mem.eql(u8, buf[lex.pos .. lex.pos + 7], "trailer")) {
                 break;
             }
             const first_tok = try lex.nextToken();
@@ -154,11 +254,19 @@ pub const Document = struct {
                 .integer => |n| if (n >= 0 and n <= 1_000_000) @intCast(n) else return PdfError.InvalidXref,
                 else => return PdfError.InvalidXref,
             };
+            // Each classic xref entry requires at least 3 tokens separated by whitespace
+            // (minimum ~6 bytes like "0 0 f\n"). Reject inflated counts immediately to
+            // prevent O(count) CPU amplification on tiny truncated files.
+            const rem_bytes = buf.len - lex.pos;
+            if (@as(u64, count) * 6 > rem_bytes) return PdfError.InvalidXref;
             var i: u32 = 0;
             while (i < count) : (i += 1) {
-                _ = try lex.nextToken();
-                _ = try lex.nextToken();
-                _ = try lex.nextToken();
+                const t1 = try lex.nextToken();
+                if (t1 != .integer) return PdfError.InvalidXref;
+                const t2 = try lex.nextToken();
+                if (t2 != .integer) return PdfError.InvalidXref;
+                const t3 = try lex.nextToken();
+                if (t3 != .keyword) return PdfError.InvalidXref;
             }
         }
 
@@ -172,8 +280,17 @@ pub const Document = struct {
         if (try lexer.dictLookup(tr_dict, "XRefStm")) |xsv| {
             if (xsv.asInt()) |xoff| {
                 if (xoff < 0) return PdfError.InvalidXref;
-                const xabs = try self.fileOffset(@intCast(xoff));
-                _ = try self.loadXrefStream(loader, xabs, scratch);
+                if (self.reader) |rdr| {
+                    const xabs = try self.fileOffsetU64(@intCast(xoff));
+                    if (scratch.len < 512) return PdfError.BufferTooSmall;
+                    const half = scratch.len / 2;
+                    const xn = try rdr.readAt(xabs, scratch[0..half]);
+                    if (xn == 0) return PdfError.InvalidXref;
+                    _ = try self.loadXrefStreamFromSlice(scratch[0..xn], 0, loader, scratch[half..]);
+                } else {
+                    const xabs = try self.fileOffset(@intCast(xoff));
+                    _ = try self.loadXrefStreamFromSlice(self.data, xabs, loader, scratch);
+                }
             } else {
                 return PdfError.InvalidXref;
             }
@@ -183,8 +300,8 @@ pub const Document = struct {
         lex.pos = subsections_start;
         while (true) {
             lex.skipWhitespaceAndComments();
-            if (lex.pos >= self.data.len) return PdfError.InvalidXref;
-            if (lex.pos + 7 <= self.data.len and std.mem.eql(u8, self.data[lex.pos .. lex.pos + 7], "trailer")) {
+            if (lex.pos >= buf.len) return PdfError.InvalidXref;
+            if (lex.pos + 7 <= buf.len and std.mem.eql(u8, buf[lex.pos .. lex.pos + 7], "trailer")) {
                 break;
             }
             const first_tok = try lex.nextToken();
@@ -197,6 +314,8 @@ pub const Document = struct {
                 .integer => |n| if (n >= 0 and n <= 1_000_000) @as(u32, @intCast(n)) else return PdfError.InvalidXref,
                 else => return PdfError.InvalidXref,
             };
+            const rem_bytes = buf.len - lex.pos;
+            if (@as(u64, count) * 6 > rem_bytes) return PdfError.InvalidXref;
 
             var i: u32 = 0;
             while (i < count) : (i += 1) {
@@ -239,8 +358,14 @@ pub const Document = struct {
         return null;
     }
 
-    fn loadXrefStream(self: *Document, loader: *XrefLoader, offset: usize, scratch: []u8) PdfError!?u64 {
-        const obj = try lexer.parseIndirectObject(self.data, offset);
+    fn loadXrefStreamFromSlice(
+        self: *Document,
+        buf: []const u8,
+        offset: usize,
+        loader: *XrefLoader,
+        scratch: []u8,
+    ) PdfError!?u64 {
+        const obj = try lexer.parseIndirectObject(buf, offset);
         const stm = switch (obj.value) {
             .stream => |s| s,
             else => return PdfError.InvalidXref,
@@ -341,9 +466,24 @@ pub const Document = struct {
         if (self.info_ref == null) {
             if (try lexer.dictLookup(dict, "Info")) |v| self.info_ref = v.asRef();
         }
-        if (self.encrypt_ref == null and self.encrypt_dict == null) {
-            if (try lexer.dictLookup(dict, "Encrypt")) |v| {
-                if (v.asRef()) |r| self.encrypt_ref = r else if (v.asDict()) |d| self.encrypt_dict = d;
+        if (try lexer.dictLookup(dict, "Encrypt")) |v| {
+            if (v != .null_val) {
+                self.has_encrypt_entry = true;
+                if (self.encrypt_ref == null and self.encrypt_dict == null and self.encrypt_dict_storage_len == 0) {
+                    if (v.asRef()) |r| {
+                        self.encrypt_ref = r;
+                    } else if (v.asDict()) |d| {
+                        if (self.reader != null) {
+                            if (d.len > self.encrypt_dict_storage.len) return PdfError.BufferTooSmall;
+                            @memcpy(self.encrypt_dict_storage[0..d.len], d);
+                            self.encrypt_dict_storage_len = d.len;
+                        } else {
+                            self.encrypt_dict = d;
+                        }
+                    } else {
+                        return PdfError.UnsupportedEncryption;
+                    }
+                }
             }
         }
         if (self.file_id_len == 0) {
@@ -366,8 +506,12 @@ pub const Document = struct {
     }
 
     pub fn resolve(self: *const Document, val: lexer.Value, scratch: []u8) PdfError!lexer.Value {
+        return self.resolveInner(val, scratch, 0);
+    }
+
+    fn resolveInner(self: *const Document, val: lexer.Value, scratch: []u8, depth: u8) PdfError!lexer.Value {
         return switch (val) {
-            .ref => |r| self.resolveObjInner(r, scratch, 0),
+            .ref => |r| self.resolveObjInner(r, scratch, depth),
             else => val,
         };
     }
@@ -379,6 +523,29 @@ pub const Document = struct {
             .free => return .null_val,
             .in_use => {
                 if (entry.gen_or_index != ref.gen) return .null_val;
+                if (self.reader) |rdr| {
+                    const abs_off = try self.fileOffsetU64(entry.offset_or_stm);
+                    if (scratch.len < 64) return PdfError.BufferTooSmall;
+                    const read_n = try rdr.readAt(abs_off, scratch);
+                    if (read_n == 0) return PdfError.InvalidXref;
+                    const win = scratch[0..read_n];
+                    var obj = try lexer.parseIndirectObject(win, 0);
+                    if (obj.num != ref.num or obj.gen != entry.gen_or_index) return PdfError.InvalidXref;
+                    if (obj.value == .stream) {
+                        if (try lexer.dictLookup(obj.value.stream.dict_bytes, "Length")) |len_v| {
+                            if (len_v.asRef()) |len_ref| {
+                                if (!len_ref.eql(ref)) {
+                                    const len_work = types.scratchAfter(scratch, obj.value.stream.dict_bytes);
+                                    const resolved_len = try self.resolveObjInner(len_ref, len_work, depth + 1);
+                                    if (resolved_len.asU32()) |decl_len| {
+                                        obj = try lexer.parseIndirectObjectWithLength(win, 0, decl_len);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return obj.value;
+                }
                 const abs_off = try self.fileOffset(entry.offset_or_stm);
                 var obj = try lexer.parseIndirectObject(self.data, abs_off);
                 if (obj.num != ref.num or obj.gen != entry.gen_or_index) return PdfError.InvalidXref;
@@ -408,7 +575,8 @@ pub const Document = struct {
                     .stream => |s| s,
                     else => return PdfError.InvalidXref,
                 };
-                return self.extractFromObjStm(stm, stm_num, ref.num, entry.gen_or_index, scratch);
+                const stm_work = types.scratchAfter(scratch, stm.raw_data);
+                return self.extractFromObjStm(stm, stm_num, ref.num, entry.gen_or_index, stm_work, depth + 1);
             },
         }
     }
@@ -420,7 +588,9 @@ pub const Document = struct {
         expected_obj_num: u32,
         index: u16,
         scratch: []u8,
+        depth: u8,
     ) PdfError!lexer.Value {
+        if (depth >= 12) return PdfError.CycleDetected;
         if (try lexer.dictLookup(stm.dict_bytes, "Type")) |tv| {
             const tname = tv.asName() orelse return PdfError.InvalidXref;
             if (!lexer.nameEql(tname, "ObjStm")) return PdfError.InvalidXref;
@@ -433,7 +603,7 @@ pub const Document = struct {
 
         if (scratch.len < 256) return PdfError.BufferTooSmall;
         const half = scratch.len / 2;
-        const raw_bytes = try self.decodeStreamBytes(stm, stm_num, 0, scratch[0..half], scratch[half..]);
+        const raw_bytes = try self.decodeStreamBytesInner(stm, stm_num, 0, scratch[0..half], scratch[half..], depth);
         if (first_off > raw_bytes.len) return PdfError.CorruptStream;
 
         var hdr_lex = lexer.Lexer.init(raw_bytes[0..first_off]);
@@ -468,6 +638,19 @@ pub const Document = struct {
         out: []u8,
         scratch: []u8,
     ) PdfError![]u8 {
+        return self.decodeStreamBytesInner(stm, obj_num, gen, out, scratch, 0);
+    }
+
+    fn decodeStreamBytesInner(
+        self: *const Document,
+        stm: lexer.StreamVal,
+        obj_num: u32,
+        gen: u16,
+        out: []u8,
+        scratch: []u8,
+        depth: u8,
+    ) PdfError![]u8 {
+        if (depth >= 12) return PdfError.CycleDetected;
         var input: []const u8 = stm.raw_data;
         var work = scratch;
         if (self.sec) |*handler| {
@@ -489,16 +672,16 @@ pub const Document = struct {
                 work = work[dec_cap..];
             }
         }
-        // Resolve indirect /Filter and /DecodeParms if present.
+        // Resolve indirect /Filter and /DecodeParms if present, propagating depth.
         const raw_filter_val = (try lexer.dictLookup(stm.dict_bytes, "Filter")) orelse {
             if (input.len > out.len) return PdfError.BufferTooSmall;
             @memcpy(out[0..input.len], input);
             return out[0..input.len];
         };
-        const filter_val = try self.resolve(raw_filter_val, work);
+        const filter_val = try self.resolveInner(raw_filter_val, work, depth + 1);
         work = types.scratchAfter(work, filter_val.backingSlice());
         const parms_val: ?lexer.Value = if (try lexer.dictLookup(stm.dict_bytes, "DecodeParms")) |pv| blk: {
-            const rv = try self.resolve(pv, work);
+            const rv = try self.resolveInner(pv, work, depth + 1);
             work = types.scratchAfter(work, rv.backingSlice());
             break :blk rv;
         } else null;
@@ -516,7 +699,7 @@ pub const Document = struct {
                 var it = lexer.ArrayIter.init(arr);
                 while (try it.next()) |item| {
                     if (count >= names.len) return PdfError.LimitExceeded;
-                    const ritem = try self.resolve(item, work);
+                    const ritem = try self.resolveInner(item, work, depth + 1);
                     work = types.scratchAfter(work, ritem.backingSlice());
                     names[count] = ritem.asName() orelse return PdfError.InvalidSyntax;
                     count += 1;
@@ -527,7 +710,7 @@ pub const Document = struct {
                         var pi: usize = 0;
                         while (try pit.next()) |pitem| : (pi += 1) {
                             if (pi < count) {
-                                const rp = try self.resolve(pitem, work);
+                                const rp = try self.resolveInner(pitem, work, depth + 1);
                                 work = types.scratchAfter(work, rp.backingSlice());
                                 parms[pi] = rp.asDict();
                             }
@@ -592,6 +775,86 @@ pub fn findStartXref(data: []const u8) PdfError!u64 {
         .integer => |n| if (n >= 0) @intCast(n) else PdfError.InvalidXref,
         else => PdfError.InvalidXref,
     };
+}
+
+/// Scans a PDF's xref trailer chain (without allocating an entry array) to
+/// estimate the required `entries_buf.len` for `Document.open`.
+pub fn scanXrefCount(data: []const u8) PdfError!usize {
+    const hdr = try parseHeaderWithOffset(data);
+    var cur_off: ?u64 = try findStartXref(data);
+    var visited: [32]u64 = undefined;
+    var visited_cnt: usize = 0;
+    var max_size: usize = 0;
+    var counted_entries: usize = 0;
+
+    while (cur_off) |off| {
+        if (visited_cnt >= visited.len) return PdfError.CycleDetected;
+        for (visited[0..visited_cnt]) |prev| {
+            if (prev == off) return PdfError.CycleDetected;
+        }
+        visited[visited_cnt] = off;
+        visited_cnt += 1;
+
+        const rel = std.math.cast(usize, off) orelse return PdfError.InvalidXref;
+        const abs = std.math.add(usize, hdr.offset, rel) catch return PdfError.InvalidXref;
+        if (abs >= data.len) return PdfError.InvalidXref;
+
+        var lex = lexer.Lexer.initAt(data, abs);
+        lex.skipWhitespaceAndComments();
+        if (lex.pos >= data.len) return PdfError.InvalidXref;
+
+        if (lex.pos + 4 <= data.len and std.mem.eql(u8, data[lex.pos .. lex.pos + 4], "xref")) {
+            _ = try lex.nextToken();
+            while (true) {
+                lex.skipWhitespaceAndComments();
+                if (lex.pos >= data.len) return PdfError.InvalidXref;
+                if (lex.pos + 7 <= data.len and std.mem.eql(u8, data[lex.pos .. lex.pos + 7], "trailer")) break;
+                const first_tok = try lex.nextToken();
+                const cnt_tok = try lex.nextToken();
+                if (first_tok != .integer) return PdfError.InvalidXref;
+                const cnt: u32 = switch (cnt_tok) {
+                    .integer => |n| if (n >= 0 and n <= 1_000_000) @intCast(n) else return PdfError.InvalidXref,
+                    else => return PdfError.InvalidXref,
+                };
+                if (@as(u64, cnt) * 6 > data.len - lex.pos) return PdfError.InvalidXref;
+                counted_entries +|= cnt;
+                var i: u32 = 0;
+                while (i < cnt) : (i += 1) {
+                    if ((try lex.nextToken()) != .integer) return PdfError.InvalidXref;
+                    if ((try lex.nextToken()) != .integer) return PdfError.InvalidXref;
+                    if ((try lex.nextToken()) != .keyword) return PdfError.InvalidXref;
+                }
+            }
+            _ = try lex.nextToken(); // trailer
+            const tr_val = try lex.parseValue(0);
+            const tr_dict = tr_val.asDict() orelse return PdfError.InvalidXref;
+            if (try lexer.dictLookup(tr_dict, "Size")) |sv| {
+                if (sv.asU32()) |sz| max_size = @max(max_size, sz);
+            }
+            cur_off = if (try lexer.dictLookup(tr_dict, "Prev")) |pv| blk: {
+                if (pv.asInt()) |poff| {
+                    if (poff >= 0) break :blk @as(u64, @intCast(poff));
+                }
+                break :blk null;
+            } else null;
+        } else {
+            const obj = try lexer.parseIndirectObject(data, abs);
+            const stm = switch (obj.value) {
+                .stream => |s| s,
+                else => return PdfError.InvalidXref,
+            };
+            if (try lexer.dictLookup(stm.dict_bytes, "Size")) |sv| {
+                if (sv.asU32()) |sz| max_size = @max(max_size, sz);
+            }
+            cur_off = if (try lexer.dictLookup(stm.dict_bytes, "Prev")) |pv| blk: {
+                if (pv.asInt()) |poff| {
+                    if (poff >= 0) break :blk @as(u64, @intCast(poff));
+                }
+                break :blk null;
+            } else null;
+        }
+    }
+    return @max(max_size, counted_entries);
 }
 
 fn readBeUint(bytes: []const u8) u64 {

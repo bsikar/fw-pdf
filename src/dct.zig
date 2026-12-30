@@ -1,7 +1,8 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap Baseline JPEG (SOF0) DCT decoder for PDF `DCTDecode` streams
+//! Zero-heap Baseline (SOF0) and DC-Progressive (SOF2) JPEG DCT decoder
+//! for PDF `DCTDecode` and DjVu `BGjp` streams.
 //! Supports 8-bit grayscale (1-component), YCbCr->RGB
 //! (3-component, 4:4:4 / 4:2:2 / 4:2:0), and 4-component CMYK.
 
@@ -135,6 +136,12 @@ const Decoder = struct {
     max_v: u8 = 1,
     restart_interval: u16 = 0,
     adobe_transform: ?u8 = null,
+    is_progressive: bool = false,
+    scan_comps: u8 = 0,
+    scan_ss: u8 = 0,
+    scan_se: u8 = 63,
+    scan_ah: u8 = 0,
+    scan_al: u8 = 0,
     scan_order: [4]u8 = .{ 0, 1, 2, 3 },
     comps: [4]Component = @splat(.{}),
     q_tables: [4][64]u16 = @splat(@splat(16)),
@@ -157,7 +164,7 @@ pub fn probe(src: []const u8) PdfError!ImageInfo {
         if (src.len - pos < 2) return PdfError.InvalidImage;
         const seg_len = std.mem.readInt(u16, src[pos..][0..2], .big);
         if (seg_len < 2 or seg_len > src.len - pos) return PdfError.InvalidImage;
-        if (marker == 0xC0) {
+        if (marker == 0xC0 or marker == 0xC2) {
             if (seg_len < 8) return PdfError.InvalidImage;
             const h = std.mem.readInt(u16, src[pos + 3 ..][0..2], .big);
             const w = std.mem.readInt(u16, src[pos + 5 ..][0..2], .big);
@@ -203,7 +210,11 @@ pub fn decodeBaseline(src: []const u8, out: []u8) PdfError!struct { info: ImageI
                 }
             },
             0xC0 => try parseSof0(&dec, seg),
-            0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF => return PdfError.UnsupportedFilter,
+            0xC2 => {
+                try parseSof0(&dec, seg);
+                dec.is_progressive = true;
+            },
+            0xC1, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF => return PdfError.UnsupportedFilter,
             0xDA => {
                 try parseSos(&dec, seg);
                 sos_pos = pos;
@@ -220,7 +231,11 @@ pub fn decodeBaseline(src: []const u8, out: []u8) PdfError!struct { info: ImageI
         return PdfError.BufferTooSmall;
     if (out.len < total) return PdfError.BufferTooSmall;
 
-    try decodeScan(&dec, src[scan_start..], out[0..total]);
+    if (dec.is_progressive) {
+        try decodeProgressiveDc(&dec, src, scan_start, out[0..total]);
+    } else {
+        try decodeScan(&dec, src[scan_start..], out[0..total]);
+    }
     return .{
         .info = .{ .width = dec.width, .height = dec.height, .components = dec.num_comps },
         .bytes = out[0..total],
@@ -235,16 +250,12 @@ fn parseDqt(dec: *Decoder, seg: []const u8) PdfError!void {
         const prec = pq_tq >> 4;
         const tid = pq_tq & 0x0F;
         if (tid >= 4 or prec != 0) return PdfError.InvalidImage;
-        const need: usize = if (prec == 0) 64 else 128;
-        if (i + need > seg.len) return PdfError.InvalidImage;
+        if (i + 64 > seg.len) return PdfError.InvalidImage;
         for (0..64) |k| {
-            dec.q_tables[tid][k] = if (prec == 0)
-                seg[i + k]
-            else
-                std.mem.readInt(u16, seg[i + k * 2 ..][0..2], .big);
+            dec.q_tables[tid][k] = seg[i + k];
         }
         dec.q_valid[tid] = true;
-        i += need;
+        i += 64;
     }
 }
 
@@ -305,7 +316,9 @@ fn parseSof0(dec: *Decoder, seg: []const u8) PdfError!void {
 fn parseSos(dec: *Decoder, seg: []const u8) PdfError!void {
     if (seg.len < 1 or dec.num_comps == 0) return PdfError.InvalidImage;
     const ns = seg[0];
-    if (ns != dec.num_comps or seg.len < 1 + @as(usize, ns) * 2 + 3) return PdfError.InvalidImage;
+    if (ns == 0 or ns > dec.num_comps or (!dec.is_progressive and ns != dec.num_comps)) return PdfError.InvalidImage;
+    if (seg.len < 1 + @as(usize, ns) * 2 + 3) return PdfError.InvalidImage;
+    dec.scan_comps = ns;
     var seen: [4]bool = @splat(false);
     for (0..ns) |i| {
         const cid = seg[1 + i * 2];
@@ -326,6 +339,94 @@ fn parseSos(dec: *Decoder, seg: []const u8) PdfError!void {
             }
         }
         if (!matched) return PdfError.InvalidImage;
+    }
+    const tail = 1 + @as(usize, ns) * 2;
+    dec.scan_ss = seg[tail];
+    dec.scan_se = seg[tail + 1];
+    dec.scan_ah = seg[tail + 2] >> 4;
+    dec.scan_al = seg[tail + 2] & 0x0F;
+}
+
+fn decodeProgressiveDcBlock(dec: *Decoder, comp_idx: usize, br: *JpegBitReader, pixels: *[64]u8) PdfError!void {
+    const comp = &dec.comps[comp_idx];
+    if (!dec.q_valid[comp.qt_id]) return PdfError.CorruptStream;
+    const qt = &dec.q_tables[comp.qt_id];
+    const dc_cat = try dec.dc_tables[comp.dc_id].decode(br);
+    if (dc_cat > 15) return PdfError.CorruptStream;
+    const dc_diff = try br.receiveExtend(@intCast(dc_cat));
+    comp.dc_pred = std.math.add(i32, comp.dc_pred, dc_diff) catch return PdfError.CorruptStream;
+    const shift: u5 = @intCast(@min(dec.scan_al, 12));
+    const scaled_pred = std.math.mul(i32, comp.dc_pred, @as(i32, 1) << shift) catch return PdfError.CorruptStream;
+    const dc_val = std.math.mul(i32, scaled_pred, @as(i32, qt[0])) catch return PdfError.CorruptStream;
+    const level = types.clampByte(@as(f32, @floatFromInt(dc_val)) * 0.125 + 128.0);
+    @memset(pixels, level);
+}
+
+fn decodeProgressiveDc(dec: *Decoder, src: []const u8, first_scan_start: usize, out: []u8) PdfError!void {
+    if (dec.scan_ss != 0 or dec.scan_ah != 0) return PdfError.UnsupportedFilter;
+    // Neutral fill (Y=128, Cb=128, Cr=128) in case a progressive scan only carries luma.
+    @memset(out, 128);
+
+    if (dec.scan_comps == dec.num_comps) {
+        var br = JpegBitReader{ .data = src[first_scan_start..] };
+        const mcu_w: usize = @as(usize, dec.max_h) * 8;
+        const mcu_h: usize = @as(usize, dec.max_v) * 8;
+        const mcus_x = (@as(usize, dec.width) + mcu_w - 1) / mcu_w;
+        const mcus_y = (@as(usize, dec.height) + mcu_h - 1) / mcu_h;
+        var blocks: [4][4][64]u8 = undefined;
+        var mcu_idx: usize = 0;
+        for (0..mcus_y) |my| {
+            for (0..mcus_x) |mx| {
+                if (dec.restart_interval != 0 and mcu_idx > 0 and (mcu_idx % dec.restart_interval) == 0) {
+                    br.resetForRestart();
+                    for (0..dec.num_comps) |c| dec.comps[c].dc_pred = 0;
+                }
+                for (0..dec.num_comps) |si| {
+                    const c = dec.scan_order[si];
+                    const count = @as(usize, dec.comps[c].h_samp) * dec.comps[c].v_samp;
+                    for (0..count) |b| {
+                        try decodeProgressiveDcBlock(dec, c, &br, &blocks[c][b]);
+                    }
+                }
+                emitMcu(dec, mx * mcu_w, my * mcu_h, mcu_w, mcu_h, &blocks, out);
+                mcu_idx += 1;
+            }
+        }
+        return;
+    }
+
+    // Non-interleaved progressive DC scan (ns == 1): decode luma (component 0) plane
+    // directly into `out` and replicate across RGB channels if multi-component.
+    const c = dec.scan_order[0];
+    var br = JpegBitReader{ .data = src[first_scan_start..] };
+    const scale_x = @max(@as(usize, 1), dec.max_h / dec.comps[c].h_samp);
+    const scale_y = @max(@as(usize, 1), dec.max_v / dec.comps[c].v_samp);
+    const blk_w = 8 * scale_x;
+    const blk_h = 8 * scale_y;
+    const blks_x = (@as(usize, dec.width) + blk_w - 1) / blk_w;
+    const blks_y = (@as(usize, dec.height) + blk_h - 1) / blk_h;
+    var pix: [64]u8 = undefined;
+    var blk_idx: usize = 0;
+    for (0..blks_y) |by| {
+        for (0..blks_x) |bx| {
+            if (dec.restart_interval != 0 and blk_idx > 0 and (blk_idx % dec.restart_interval) == 0) {
+                br.resetForRestart();
+                dec.comps[c].dc_pred = 0;
+            }
+            try decodeProgressiveDcBlock(dec, c, &br, &pix);
+            const val = pix[0];
+            for (0..blk_h) |ly| {
+                const py = by * blk_h + ly;
+                if (py >= dec.height) break;
+                for (0..blk_w) |lx| {
+                    const px = bx * blk_w + lx;
+                    if (px >= dec.width) break;
+                    const dst = (py * dec.width + px) * dec.num_comps;
+                    for (0..dec.num_comps) |ch| out[dst + ch] = val;
+                }
+            }
+            blk_idx += 1;
+        }
     }
 }
 

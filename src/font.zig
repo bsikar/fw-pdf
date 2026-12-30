@@ -22,7 +22,6 @@ pub const FontKind = enum {
     cid_type0,
     cid_type2,
     type3,
-    cff,
 };
 
 pub const BaseEncoding = enum {
@@ -34,6 +33,16 @@ pub const BaseEncoding = enum {
     identity_v,
     cjk_utf16_h,
     cjk_utf16_v,
+    shift_jis,
+    gbk,
+};
+
+pub const StandardFamily = enum {
+    helvetica,
+    helvetica_bold,
+    times_roman,
+    times_bold,
+    courier,
 };
 
 pub const WritingMode = enum { horizontal, vertical };
@@ -230,13 +239,36 @@ pub const Type1CffInfo = struct {
         const text = if (data[0] == 0x80 and data[1] == 0x01 and data.len > 6) data[6..] else data;
         if (std.mem.indexOf(u8, text, "/FontName")) |fn_pos| {
             var lex = lexer.Lexer.initAt(text, fn_pos + 9);
-            if (lex.nextToken() catch .eof == .name) {
-                lex.pos = fn_pos + 9;
-                const tok = lex.nextToken() catch .eof;
-                if (tok == .name) {
-                    info.font_name.appendSlice(tok.name[0..@min(tok.name.len, 64)]) catch {};
-                }
+            const tok = lex.nextToken() catch .eof;
+            if (tok == .name) {
+                info.font_name.appendSlice(tok.name[0..@min(tok.name.len, 64)]) catch {};
             }
+        }
+        if (std.mem.indexOf(u8, text, "/FontBBox")) |bb_pos| {
+            var lex = lexer.Lexer.initAt(text, bb_pos + 9);
+            if (lex.parseValue(0)) |val| {
+                if (val.asArray()) |arr| {
+                    if (pages.parseRectArray(arr)) |r| info.bbox = r else |_| {}
+                }
+            } else |_| {}
+        }
+        if (std.mem.indexOf(u8, text, "/FontMatrix")) |fm_pos| {
+            var lex = lexer.Lexer.initAt(text, fm_pos + 11);
+            if (lex.parseValue(0)) |val| {
+                if (val.asArray()) |arr| {
+                    var it = lexer.ArrayIter.init(arr);
+                    if (it.next() catch null) |first| {
+                        if (first.asF32()) |sx| {
+                            if (std.math.isFinite(sx) and @abs(sx) > 1e-6) {
+                                const upm = 1.0 / @abs(sx);
+                                if (std.math.isFinite(upm) and upm >= 16.0 and upm <= 16384.0) {
+                                    info.units_per_em = upm;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else |_| {}
         }
         return info;
     }
@@ -269,28 +301,54 @@ pub const CodeSpaceRange = struct {
 pub const ToUnicodeCMap = struct {
     codespaces: [16]CodeSpaceRange = undefined,
     codespace_len: usize = 0,
-    chars: [256]BfChar = undefined,
+    chars: [1024]BfChar = undefined,
     char_len: usize = 0,
-    ranges: [64]BfRange = undefined,
+    ranges: [128]BfRange = undefined,
     range_len: usize = 0,
     code_bytes: u8 = 1,
 
-    pub fn parse(stream_data: []const u8) ToUnicodeCMap {
-        var cmap = ToUnicodeCMap{};
+    /// In-place parser avoiding multi-KiB return-by-value copies on Cortex-M85 stacks.
+    pub fn parseInto(out: *ToUnicodeCMap, stream_data: []const u8) void {
+        out.codespace_len = 0;
+        out.char_len = 0;
+        out.range_len = 0;
+        out.code_bytes = 1;
         var lex = lexer.Lexer.init(stream_data);
         while (true) {
             const tok = lex.nextToken() catch break;
             if (tok == .eof) break;
             if (tok != .keyword) continue;
             if (std.mem.eql(u8, tok.keyword, "begincodespacerange")) {
-                parseCodeSpace(&lex, &cmap);
+                parseCodeSpace(&lex, out);
             } else if (std.mem.eql(u8, tok.keyword, "beginbfchar")) {
-                parseBfChar(&lex, &cmap);
+                parseBfChar(&lex, out);
             } else if (std.mem.eql(u8, tok.keyword, "beginbfrange")) {
-                parseBfRange(&lex, &cmap);
+                parseBfRange(&lex, out);
             }
         }
+    }
+
+    pub fn parse(stream_data: []const u8) ToUnicodeCMap {
+        var cmap: ToUnicodeCMap = undefined;
+        parseInto(&cmap, stream_data);
         return cmap;
+    }
+
+    pub fn isTwoByteLead(self: *const ToUnicodeCMap, b: u8) bool {
+        if (self.codespace_len > 0) {
+            for (self.codespaces[0..self.codespace_len]) |cs| {
+                if (cs.byte_len == 1 and b >= cs.lo and b <= cs.hi) return false;
+            }
+            for (self.codespaces[0..self.codespace_len]) |cs| {
+                if (cs.byte_len == 2) {
+                    const lo_hi: u8 = @intCast((cs.lo >> 8) & 0xFF);
+                    const hi_hi: u8 = @intCast((cs.hi >> 8) & 0xFF);
+                    if (b >= lo_hi and b <= hi_hi) return true;
+                }
+            }
+            return false;
+        }
+        return self.code_bytes == 2;
     }
 
     pub fn matchCodeLen(self: *const ToUnicodeCMap, raw: []const u8) usize {
@@ -426,6 +484,7 @@ pub const CidWidthRange = struct {
 pub const PdfFont = struct {
     kind: FontKind = .type1,
     base_font: types.FixedBuf(64) = .{},
+    standard_family: StandardFamily = .helvetica,
     encoding: BaseEncoding = .win_ansi,
     writing_mode: WritingMode = .horizontal,
     first_char: u16 = 0,
@@ -441,50 +500,74 @@ pub const PdfFont = struct {
     to_unicode: ToUnicodeCMap = .{},
     is_monospace: bool = false,
 
-    pub fn parse(doc: *const xref.Document, font_dict: []const u8, scratch: []u8) PdfError!PdfFont {
-        var f = PdfFont{};
+    pub fn reset(self: *PdfFont) void {
+        self.kind = .type1;
+        self.base_font.clear();
+        self.standard_family = .helvetica;
+        self.encoding = .win_ansi;
+        self.writing_mode = .horizontal;
+        self.first_char = 0;
+        self.last_char = 255;
+        @memset(&self.widths, 0);
+        @memset(&self.width_present, false);
+        self.has_widths = false;
+        self.default_width = 600;
+        self.cid_width_len = 0;
+        @memset(&self.differences, 0);
+        self.has_to_unicode = false;
+        self.to_unicode.codespace_len = 0;
+        self.to_unicode.char_len = 0;
+        self.to_unicode.range_len = 0;
+        self.to_unicode.code_bytes = 1;
+        self.is_monospace = false;
+    }
+
+    /// Out-pointer font parser that initializes `*out` in place with minimal stack usage.
+    pub fn parseInto(out: *PdfFont, doc: *const xref.Document, font_dict: []const u8, scratch: []u8) PdfError!void {
+        out.reset();
         const work = types.scratchAfter(scratch, font_dict);
         if (try lexer.dictLookup(font_dict, "Subtype")) |sv| {
             if (sv.asName()) |n| {
-                if (lexer.nameEql(n, "Type1")) f.kind = .type1 else if (lexer.nameEql(n, "TrueType")) f.kind = .truetype else if (lexer.nameEql(n, "Type0")) f.kind = .type0_cid else if (lexer.nameEql(n, "Type3")) f.kind = .type3 else if (lexer.nameEql(n, "CIDFontType0")) f.kind = .cid_type0 else if (lexer.nameEql(n, "CIDFontType2")) f.kind = .cid_type2;
+                if (lexer.nameEql(n, "Type1")) out.kind = .type1 else if (lexer.nameEql(n, "TrueType")) out.kind = .truetype else if (lexer.nameEql(n, "Type0")) out.kind = .type0_cid else if (lexer.nameEql(n, "Type3")) out.kind = .type3 else if (lexer.nameEql(n, "CIDFontType0")) out.kind = .cid_type0 else if (lexer.nameEql(n, "CIDFontType2")) out.kind = .cid_type2;
             }
         }
         if (try lexer.dictLookup(font_dict, "BaseFont")) |bv| {
             if (bv.asName()) |n| {
-                f.base_font.appendSlice(n[0..@min(n.len, 64)]) catch {};
-                if (std.mem.indexOf(u8, n, "Courier") != null or std.mem.indexOf(u8, n, "Mono") != null) {
-                    f.is_monospace = true;
-                    f.default_width = 600;
+                out.base_font.appendSlice(n[0..@min(n.len, 64)]) catch {};
+                out.standard_family = detectStandardFamily(n);
+                if (out.standard_family == .courier) {
+                    out.is_monospace = true;
+                    out.default_width = 600;
                 }
             }
         }
         if (try lexer.dictLookup(font_dict, "FirstChar")) |fv| {
-            if (fv.asU32()) |u| f.first_char = @intCast(@min(u, 255));
+            if (fv.asU32()) |u| out.first_char = @intCast(@min(u, 255));
         }
         if (try lexer.dictLookup(font_dict, "LastChar")) |lv| {
-            if (lv.asU32()) |u| f.last_char = @intCast(@min(u, 255));
+            if (lv.asU32()) |u| out.last_char = @intCast(@min(u, 255));
         }
         if (try lexer.dictLookup(font_dict, "Widths")) |wv| {
             const res = try doc.resolve(wv, work);
             if (res.asArray()) |arr| {
                 var it = lexer.ArrayIter.init(arr);
-                var c: usize = f.first_char;
+                var c: usize = out.first_char;
                 while (try it.next()) |item| : (c += 1) {
                     if (c >= 256) break;
                     if (item.asU32()) |w| {
-                        f.widths[c] = @intCast(@min(w, 4000));
-                        f.width_present[c] = true;
+                        out.widths[c] = @intCast(@min(w, 4000));
+                        out.width_present[c] = true;
                     }
                 }
-                f.has_widths = true;
+                out.has_widths = true;
             }
         }
         if (try lexer.dictLookup(font_dict, "Encoding")) |ev| {
-            try parseEncoding(doc, ev, &f, work);
+            try parseEncoding(doc, ev, out, work);
         }
         // CIDFont descendant metrics (/DescendantFonts -> /DW, /W)
-        if (f.kind == .type0_cid) {
-            f.default_width = 1000;
+        if (out.kind == .type0_cid) {
+            out.default_width = 1000;
             if (try lexer.dictLookup(font_dict, "DescendantFonts")) |dfv| {
                 const df_res = try doc.resolve(dfv, work);
                 if (df_res.asArray()) |arr| {
@@ -495,11 +578,11 @@ pub const PdfFont = struct {
                         if (cid_obj.asDict()) |cid_d| {
                             const cid_work = types.scratchAfter(df_work, cid_d);
                             if (try lexer.dictLookup(cid_d, "DW")) |dwv| {
-                                if (dwv.asU32()) |dw| f.default_width = @intCast(@min(dw, 4000));
+                                if (dwv.asU32()) |dw| out.default_width = @intCast(@min(dw, 4000));
                             }
                             if (try lexer.dictLookup(cid_d, "W")) |wv| {
                                 const wres = try doc.resolve(wv, cid_work);
-                                if (wres.asArray()) |warr| parseCidWidths(warr, &f);
+                                if (wres.asArray()) |warr| parseCidWidths(warr, out);
                             }
                         }
                     }
@@ -516,22 +599,31 @@ pub const PdfFont = struct {
                     const cm_opt: ?[]const u8 = if (doc.sec == null and !has_filter)
                         obj.stream.raw_data
                     else if (scratch.len >= 64) blk: {
-                        const half = scratch.len / 2;
-                        break :blk doc.decodeStreamBytes(
-                            obj.stream,
-                            ref.num,
-                            ref.gen,
-                            scratch[0..half],
-                            scratch[half..],
-                        ) catch null;
+                        const stm_work = types.scratchAfter(scratch, obj.stream.raw_data);
+                        if (stm_work.len >= 64) {
+                            const half = stm_work.len / 2;
+                            break :blk doc.decodeStreamBytes(
+                                obj.stream,
+                                ref.num,
+                                ref.gen,
+                                stm_work[0..half],
+                                stm_work[half..],
+                            ) catch null;
+                        }
+                        break :blk null;
                     } else null;
                     if (cm_opt) |cm_bytes| {
-                        f.to_unicode = ToUnicodeCMap.parse(cm_bytes);
-                        f.has_to_unicode = true;
+                        ToUnicodeCMap.parseInto(&out.to_unicode, cm_bytes);
+                        out.has_to_unicode = true;
                     }
                 }
             }
         }
+    }
+
+    pub fn parse(doc: *const xref.Document, font_dict: []const u8, scratch: []u8) PdfError!PdfFont {
+        var f: PdfFont = undefined;
+        try parseInto(&f, doc, font_dict, scratch);
         return f;
     }
 
@@ -545,8 +637,8 @@ pub const PdfFont = struct {
         if (self.has_widths and code < 256 and self.width_present[code]) {
             return @floatFromInt(self.widths[code]);
         }
-        if (self.is_monospace) return 600.0;
-        if (code < 128) return @floatFromInt(standardHelveticaWidth(@intCast(code)));
+        if (self.is_monospace or self.standard_family == .courier) return 600.0;
+        if (code < 128) return @floatFromInt(standardFamilyWidth(self.standard_family, @intCast(code)));
         return @floatFromInt(self.default_width);
     }
 
@@ -555,20 +647,66 @@ pub const PdfFont = struct {
         cp: u21,
     };
 
-    /// Consumes the next character code from `raw[pos.*..]`, supporting mixed
-    /// 1-byte / 2-byte codespace ranges, CID/UTF-16 fonts, and simple 1-byte fonts.
-    pub fn nextGlyph(self: *const PdfFont, raw: []const u8, pos: *usize) ?DecodedGlyph {
-        if (pos.* >= raw.len) return null;
-        const rem = raw[pos.*..];
-        const step: usize = if (self.has_to_unicode and self.to_unicode.codespace_len > 0)
-            self.to_unicode.matchCodeLen(rem)
-        else if ((self.kind == .type0_cid or
+    /// Returns true if the final byte of `chunk` starts an incomplete 2-byte code
+    /// under this font's encoding / codespace table (used at 512B stream chunk splits).
+    pub fn hasTrailingIncompleteCode(self: *const PdfFont, chunk: []const u8) bool {
+        if (chunk.len == 0) return false;
+        var pos: usize = 0;
+        while (pos < chunk.len) {
+            const rem = chunk[pos..];
+            if (rem.len == 1) {
+                if (self.has_to_unicode and self.to_unicode.codespace_len > 0) {
+                    return self.to_unicode.isTwoByteLead(rem[0]);
+                }
+                if (self.encoding == .shift_jis) {
+                    return isShiftJisLead(rem[0]);
+                }
+                if (self.encoding == .gbk) {
+                    return rem[0] >= 0x81 and rem[0] <= 0xFE;
+                }
+                if (self.kind == .type0_cid or
+                    self.encoding == .identity_h or self.encoding == .identity_v or
+                    self.encoding == .cjk_utf16_h or self.encoding == .cjk_utf16_v or
+                    (self.has_to_unicode and self.to_unicode.code_bytes == 2))
+                {
+                    return true;
+                }
+                return false;
+            }
+            const step = self.codeStep(rem);
+            pos += step;
+        }
+        return false;
+    }
+
+    fn codeStep(self: *const PdfFont, rem: []const u8) usize {
+        if (self.has_to_unicode and self.to_unicode.codespace_len > 0) {
+            return self.to_unicode.matchCodeLen(rem);
+        }
+        if (self.encoding == .shift_jis) {
+            if (isShiftJisLead(rem[0]) and rem.len >= 2) return 2;
+            return 1;
+        }
+        if (self.encoding == .gbk) {
+            if (rem[0] >= 0x81 and rem[0] <= 0xFE and rem.len >= 2) return 2;
+            return 1;
+        }
+        if ((self.kind == .type0_cid or
             self.encoding == .identity_h or self.encoding == .identity_v or
             self.encoding == .cjk_utf16_h or self.encoding == .cjk_utf16_v or
             (self.has_to_unicode and self.to_unicode.code_bytes == 2)) and rem.len >= 2)
-            2
-        else
-            1;
+        {
+            return 2;
+        }
+        return 1;
+    }
+
+    /// Consumes the next character code from `raw[pos.*..]`, supporting mixed
+    /// 1-byte / 2-byte codespace ranges, Shift-JIS/GBK, CID/UTF-16, and simple 1-byte fonts.
+    pub fn nextGlyph(self: *const PdfFont, raw: []const u8, pos: *usize) ?DecodedGlyph {
+        if (pos.* >= raw.len) return null;
+        const rem = raw[pos.*..];
+        const step = self.codeStep(rem);
         const code: u32 = if (step == 2)
             (@as(u32, rem[0]) << 8) | rem[1]
         else
@@ -594,6 +732,12 @@ pub const PdfFont = struct {
     pub fn codeToUnicode(self: *const PdfFont, code: u32) u21 {
         if (self.has_to_unicode) {
             if (self.to_unicode.lookup(code)) |cp| return cp;
+        }
+        if (self.encoding == .shift_jis) {
+            return shiftJisToUnicode(code);
+        }
+        if (self.encoding == .gbk) {
+            return gbkToUnicode(code);
         }
         if (self.encoding == .cjk_utf16_h or self.encoding == .cjk_utf16_v or
             self.encoding == .identity_h or self.encoding == .identity_v)
@@ -654,17 +798,82 @@ fn applyEncodingName(n: []const u8, f: *PdfFont) void {
     } else if (lexer.nameEql(n, "Identity-V")) {
         f.encoding = .identity_v;
         f.writing_mode = .vertical;
+    } else if (std.mem.indexOf(u8, n, "RKSJ") != null) {
+        f.encoding = .shift_jis;
+        f.writing_mode = if (std.mem.endsWith(u8, n, "-V")) .vertical else .horizontal;
+    } else if (std.mem.indexOf(u8, n, "GBK") != null or std.mem.indexOf(u8, n, "GB-EUC") != null) {
+        f.encoding = .gbk;
+        f.writing_mode = if (std.mem.endsWith(u8, n, "-V")) .vertical else .horizontal;
     } else if (std.mem.indexOf(u8, n, "UTF16-V") != null or std.mem.endsWith(u8, n, "-V")) {
         f.encoding = .cjk_utf16_v;
         f.writing_mode = .vertical;
-    } else if (std.mem.indexOf(u8, n, "UTF16-H") != null or std.mem.indexOf(u8, n, "RKSJ") != null or
-        std.mem.indexOf(u8, n, "GBK") != null or std.mem.indexOf(u8, n, "UniJIS") != null or
+    } else if (std.mem.indexOf(u8, n, "UTF16-H") != null or std.mem.indexOf(u8, n, "UniJIS") != null or
         std.mem.indexOf(u8, n, "UniGB") != null or std.mem.indexOf(u8, n, "UniCNS") != null or
         std.mem.indexOf(u8, n, "UniKS") != null)
     {
         f.encoding = .cjk_utf16_h;
         f.writing_mode = .horizontal;
     }
+}
+
+fn detectStandardFamily(name: []const u8) StandardFamily {
+    if (std.mem.indexOf(u8, name, "Courier") != null or std.mem.indexOf(u8, name, "Mono") != null) {
+        return .courier;
+    }
+    const is_bold = std.mem.indexOf(u8, name, "Bold") != null;
+    if (std.mem.indexOf(u8, name, "Times") != null or std.mem.indexOf(u8, name, "Serif") != null) {
+        return if (is_bold) .times_bold else .times_roman;
+    }
+    return if (is_bold) .helvetica_bold else .helvetica;
+}
+
+fn isShiftJisLead(b: u8) bool {
+    return (b >= 0x81 and b <= 0x9F) or (b >= 0xE0 and b <= 0xFC);
+}
+
+pub fn shiftJisToUnicode(code: u32) u21 {
+    if (code < 0x80) {
+        return switch (code) {
+            0x5C => 0x00A5, // Yen sign in JIS X 0201 (or ASCII backslash)
+            0x7E => 0x203E,
+            else => @intCast(code),
+        };
+    }
+    if (code >= 0xA1 and code <= 0xDF) {
+        return @intCast(0xFF61 + (code - 0xA1)); // Halfwidth Katakana
+    }
+    if (code <= 0xFFFF) {
+        // Common JIS X 0208 non-kanji rows (punctuation, fullwidth ASCII, Hiragana, Katakana)
+        if (code == 0x8140) return 0x3000; // Ideographic space
+        if (code == 0x8141) return 0x3001; // 、
+        if (code == 0x8142) return 0x3002; // 。
+        if (code == 0x8145) return 0x30FB; // ・
+        if (code == 0x815B) return 0x30FC; // ー
+        if (code == 0x8175) return 0x300C; // 「
+        if (code == 0x8176) return 0x300D; // 」
+        if (code == 0x8177) return 0x300E; // 『
+        if (code == 0x8178) return 0x300F; // 』
+        if (code >= 0x824F and code <= 0x8258) return @intCast(0xFF10 + (code - 0x824F)); // Fullwidth 0-9
+        if (code >= 0x8260 and code <= 0x8279) return @intCast(0xFF21 + (code - 0x8260)); // Fullwidth A-Z
+        if (code >= 0x8281 and code <= 0x829A) return @intCast(0xFF41 + (code - 0x8281)); // Fullwidth a-z
+        if (code >= 0x829F and code <= 0x82F1) return @intCast(0x3041 + (code - 0x829F)); // Hiragana ぁ..ん
+        if (code >= 0x8340 and code <= 0x837E) return @intCast(0x30A1 + (code - 0x8340)); // Katakana ァ..ミ
+        if (code >= 0x8380 and code <= 0x8396) return @intCast(0x30E0 + (code - 0x8380)); // Katakana ム..ヶ
+    }
+    return 0xFFFD;
+}
+
+pub fn gbkToUnicode(code: u32) u21 {
+    if (code < 0x80) return @intCast(code);
+    if (code == 0xA1A1) return 0x3000;
+    if (code == 0xA1A2) return 0x3001;
+    if (code == 0xA1A3) return 0x3002;
+    if (code >= 0xA3B0 and code <= 0xA3B9) return @intCast(0xFF10 + (code - 0xA3B0));
+    if (code >= 0xA3C1 and code <= 0xA3DA) return @intCast(0xFF21 + (code - 0xA3C1));
+    if (code >= 0xA3E1 and code <= 0xA3FA) return @intCast(0xFF41 + (code - 0xA3E1));
+    if (code >= 0xA4A1 and code <= 0xA4F3) return @intCast(0x3041 + (code - 0xA4A1)); // Hiragana
+    if (code >= 0xA5A1 and code <= 0xA5F6) return @intCast(0x30A1 + (code - 0xA5A1)); // Katakana
+    return 0xFFFD;
 }
 
 fn parseCidWidths(arr_bytes: []const u8, f: *PdfFont) void {
@@ -731,61 +940,255 @@ pub fn winAnsiToUnicode(b: u8) u21 {
     };
 }
 
+/// Complete 128-entry MacRoman high-byte (`0x80..0xFF`) to Unicode table.
+const mac_roman_high = [128]u21{
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, // 80-87
+    0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8, // 88-8F
+    0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3, // 90-97
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC, // 98-9F
+    0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF, // A0-A7
+    0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8, // A8-AF
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211, // B0-B7
+    0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8, // B8-BF
+    0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB, // C0-C7
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153, // C8-CF
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA, // D0-D7
+    0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02, // D8-DF
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, // E0-E7
+    0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4, // E8-EF
+    0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC, // F0-F7
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7, // F8-FF
+};
+
 pub fn macRomanToUnicode(b: u8) u21 {
     if (b < 0x80) return b;
-    return switch (b) {
-        0x80 => 0x00C4,
-        0x81 => 0x00C5,
-        0x82 => 0x00C7,
-        0x83 => 0x00C9,
-        0x84 => 0x00D1,
-        0x85 => 0x00D6,
-        0x86 => 0x00DC,
-        0x87 => 0x00E1,
-        0x88 => 0x00E0,
-        0x89 => 0x00E2,
-        0x8A => 0x00E4,
-        0x8E => 0x00E9,
-        0x9F => 0x00FC,
-        0xA5 => 0x2022,
-        0xD0 => 0x2013,
-        0xD1 => 0x2014,
-        0xD2 => 0x201C,
-        0xD3 => 0x201D,
-        0xD4 => 0x2018,
-        0xD5 => 0x2019,
-        else => b,
-    };
+    return mac_roman_high[b - 0x80];
 }
 
-fn glyphNameToUnicode(name: []const u8) u21 {
+const AglEntry = struct { name: []const u8, cp: u21 };
+
+const agl_table = [_]AglEntry{
+    .{ .name = "space", .cp = ' ' },
+    .{ .name = "exclam", .cp = '!' },
+    .{ .name = "quotedbl", .cp = '"' },
+    .{ .name = "numbersign", .cp = '#' },
+    .{ .name = "dollar", .cp = '$' },
+    .{ .name = "percent", .cp = '%' },
+    .{ .name = "ampersand", .cp = '&' },
+    .{ .name = "quotesingle", .cp = '\'' },
+    .{ .name = "parenleft", .cp = '(' },
+    .{ .name = "parenright", .cp = ')' },
+    .{ .name = "asterisk", .cp = '*' },
+    .{ .name = "plus", .cp = '+' },
+    .{ .name = "comma", .cp = ',' },
+    .{ .name = "hyphen", .cp = '-' },
+    .{ .name = "period", .cp = '.' },
+    .{ .name = "slash", .cp = '/' },
+    .{ .name = "zero", .cp = '0' },
+    .{ .name = "one", .cp = '1' },
+    .{ .name = "two", .cp = '2' },
+    .{ .name = "three", .cp = '3' },
+    .{ .name = "four", .cp = '4' },
+    .{ .name = "five", .cp = '5' },
+    .{ .name = "six", .cp = '6' },
+    .{ .name = "seven", .cp = '7' },
+    .{ .name = "eight", .cp = '8' },
+    .{ .name = "nine", .cp = '9' },
+    .{ .name = "colon", .cp = ':' },
+    .{ .name = "semicolon", .cp = ';' },
+    .{ .name = "less", .cp = '<' },
+    .{ .name = "equal", .cp = '=' },
+    .{ .name = "greater", .cp = '>' },
+    .{ .name = "question", .cp = '?' },
+    .{ .name = "at", .cp = '@' },
+    .{ .name = "bracketleft", .cp = '[' },
+    .{ .name = "backslash", .cp = '\\' },
+    .{ .name = "bracketright", .cp = ']' },
+    .{ .name = "asciicircum", .cp = '^' },
+    .{ .name = "underscore", .cp = '_' },
+    .{ .name = "grave", .cp = '`' },
+    .{ .name = "braceleft", .cp = '{' },
+    .{ .name = "bar", .cp = '|' },
+    .{ .name = "braceright", .cp = '}' },
+    .{ .name = "asciitilde", .cp = '~' },
+    .{ .name = "minus", .cp = 0x2212 },
+    .{ .name = "endash", .cp = 0x2013 },
+    .{ .name = "emdash", .cp = 0x2014 },
+    .{ .name = "bullet", .cp = 0x2022 },
+    .{ .name = "ellipsis", .cp = 0x2026 },
+    .{ .name = "dagger", .cp = 0x2020 },
+    .{ .name = "daggerdbl", .cp = 0x2021 },
+    .{ .name = "trademark", .cp = 0x2122 },
+    .{ .name = "copyright", .cp = 0x00A9 },
+    .{ .name = "registered", .cp = 0x00AE },
+    .{ .name = "degree", .cp = 0x00B0 },
+    .{ .name = "plusminus", .cp = 0x00B1 },
+    .{ .name = "multiply", .cp = 0x00D7 },
+    .{ .name = "divide", .cp = 0x00F7 },
+    .{ .name = "section", .cp = 0x00A7 },
+    .{ .name = "paragraph", .cp = 0x00B6 },
+    .{ .name = "sterling", .cp = 0x00A3 },
+    .{ .name = "yen", .cp = 0x00A5 },
+    .{ .name = "cent", .cp = 0x00A2 },
+    .{ .name = "fi", .cp = 0xFB01 },
+    .{ .name = "fl", .cp = 0xFB02 },
+    .{ .name = "Euro", .cp = 0x20AC },
+    .{ .name = "quoteleft", .cp = 0x2018 },
+    .{ .name = "quoteright", .cp = 0x2019 },
+    .{ .name = "quotesinglbase", .cp = 0x201A },
+    .{ .name = "quotedblleft", .cp = 0x201C },
+    .{ .name = "quotedblright", .cp = 0x201D },
+    .{ .name = "quotedblbase", .cp = 0x201E },
+    .{ .name = "guilsinglleft", .cp = 0x2039 },
+    .{ .name = "guilsinglright", .cp = 0x203A },
+    .{ .name = "guillemotleft", .cp = 0x00AB },
+    .{ .name = "guillemotright", .cp = 0x00BB },
+    .{ .name = "Agrave", .cp = 0x00C0 },
+    .{ .name = "Aacute", .cp = 0x00C1 },
+    .{ .name = "Acircumflex", .cp = 0x00C2 },
+    .{ .name = "Atilde", .cp = 0x00C3 },
+    .{ .name = "Adieresis", .cp = 0x00C4 },
+    .{ .name = "Aring", .cp = 0x00C5 },
+    .{ .name = "AE", .cp = 0x00C6 },
+    .{ .name = "Ccedilla", .cp = 0x00C7 },
+    .{ .name = "Egrave", .cp = 0x00C8 },
+    .{ .name = "Eacute", .cp = 0x00C9 },
+    .{ .name = "Ecircumflex", .cp = 0x00CA },
+    .{ .name = "Edieresis", .cp = 0x00CB },
+    .{ .name = "Igrave", .cp = 0x00CC },
+    .{ .name = "Iacute", .cp = 0x00CD },
+    .{ .name = "Icircumflex", .cp = 0x00CE },
+    .{ .name = "Idieresis", .cp = 0x00CF },
+    .{ .name = "Ntilde", .cp = 0x00D1 },
+    .{ .name = "Ograve", .cp = 0x00D2 },
+    .{ .name = "Oacute", .cp = 0x00D3 },
+    .{ .name = "Ocircumflex", .cp = 0x00D4 },
+    .{ .name = "Otilde", .cp = 0x00D5 },
+    .{ .name = "Odieresis", .cp = 0x00D6 },
+    .{ .name = "Oslash", .cp = 0x00D8 },
+    .{ .name = "Ugrave", .cp = 0x00D9 },
+    .{ .name = "Uacute", .cp = 0x00DA },
+    .{ .name = "Ucircumflex", .cp = 0x00DB },
+    .{ .name = "Udieresis", .cp = 0x00DC },
+    .{ .name = "Yacute", .cp = 0x00DD },
+    .{ .name = "germandbls", .cp = 0x00DF },
+    .{ .name = "agrave", .cp = 0x00E0 },
+    .{ .name = "aacute", .cp = 0x00E1 },
+    .{ .name = "acircumflex", .cp = 0x00E2 },
+    .{ .name = "atilde", .cp = 0x00E3 },
+    .{ .name = "adieresis", .cp = 0x00E4 },
+    .{ .name = "aring", .cp = 0x00E5 },
+    .{ .name = "ae", .cp = 0x00E6 },
+    .{ .name = "ccedilla", .cp = 0x00E7 },
+    .{ .name = "egrave", .cp = 0x00E8 },
+    .{ .name = "eacute", .cp = 0x00E9 },
+    .{ .name = "ecircumflex", .cp = 0x00EA },
+    .{ .name = "edieresis", .cp = 0x00EB },
+    .{ .name = "igrave", .cp = 0x00EC },
+    .{ .name = "iacute", .cp = 0x00ED },
+    .{ .name = "icircumflex", .cp = 0x00EE },
+    .{ .name = "idieresis", .cp = 0x00EF },
+    .{ .name = "ntilde", .cp = 0x00F1 },
+    .{ .name = "ograve", .cp = 0x00F2 },
+    .{ .name = "oacute", .cp = 0x00F3 },
+    .{ .name = "ocircumflex", .cp = 0x00F4 },
+    .{ .name = "otilde", .cp = 0x00F5 },
+    .{ .name = "odieresis", .cp = 0x00F6 },
+    .{ .name = "oslash", .cp = 0x00F8 },
+    .{ .name = "ugrave", .cp = 0x00F9 },
+    .{ .name = "uacute", .cp = 0x00FA },
+    .{ .name = "ucircumflex", .cp = 0x00FB },
+    .{ .name = "udieresis", .cp = 0x00FC },
+    .{ .name = "yacute", .cp = 0x00FD },
+    .{ .name = "ydieresis", .cp = 0x00FF },
+    .{ .name = "OE", .cp = 0x0152 },
+    .{ .name = "oe", .cp = 0x0153 },
+    .{ .name = "Scaron", .cp = 0x0160 },
+    .{ .name = "scaron", .cp = 0x0161 },
+    .{ .name = "Ydieresis", .cp = 0x0178 },
+    .{ .name = "Zcaron", .cp = 0x017D },
+    .{ .name = "zcaron", .cp = 0x017E },
+    .{ .name = "Lslash", .cp = 0x0141 },
+    .{ .name = "lslash", .cp = 0x0142 },
+};
+
+pub fn glyphNameToUnicode(name: []const u8) u21 {
     if (name.len == 1) return name[0];
     if (std.mem.startsWith(u8, name, "uni") and name.len == 7) {
         if (std.fmt.parseInt(u21, name[3..7], 16)) |cp| {
             if (!(cp >= 0xD800 and cp <= 0xDFFF)) return cp;
         } else |_| {}
     }
-    if (std.mem.eql(u8, name, "space")) return ' ';
-    if (std.mem.eql(u8, name, "period")) return '.';
-    if (std.mem.eql(u8, name, "comma")) return ',';
-    if (std.mem.eql(u8, name, "hyphen") or std.mem.eql(u8, name, "minus")) return '-';
-    if (std.mem.eql(u8, name, "endash")) return 0x2013;
-    if (std.mem.eql(u8, name, "emdash")) return 0x2014;
-    if (std.mem.eql(u8, name, "bullet")) return 0x2022;
-    if (std.mem.eql(u8, name, "fi")) return 0xFB01;
-    if (std.mem.eql(u8, name, "fl")) return 0xFB02;
-    if (std.mem.eql(u8, name, "Euro")) return 0x20AC;
-    if (std.mem.eql(u8, name, "quotedblleft")) return 0x201C;
-    if (std.mem.eql(u8, name, "quotedblright")) return 0x201D;
+    if (name.len >= 5 and name.len <= 7 and name[0] == 'u') {
+        if (std.fmt.parseInt(u21, name[1..], 16)) |cp| {
+            if (cp <= 0x10FFFF and !(cp >= 0xD800 and cp <= 0xDFFF)) return cp;
+        } else |_| {}
+    }
+    // Adobe Cyrillic afii10017..afii10097 (А..Я, а..я, Ё/ё)
+    if (std.mem.startsWith(u8, name, "afii") and name.len == 9) {
+        if (std.fmt.parseInt(u32, name[4..9], 10)) |code| {
+            if (code >= 10017 and code <= 10048) return @intCast(0x0410 + (code - 10017)); // А..Я
+            if (code >= 10065 and code <= 10096) return @intCast(0x0430 + (code - 10065)); // а..я
+            if (code == 10023) return 0x0401; // Ё
+            if (code == 10071) return 0x0451; // ё
+        } else |_| {}
+    }
+    for (agl_table) |e| {
+        if (std.mem.eql(u8, name, e.name)) return e.cp;
+    }
     return '?';
 }
 
-pub fn standardHelveticaWidth(ch: u8) u16 {
-    return switch (ch) {
-        ' ', '!', '.', ',', ':', ';', 'i', 'l', 'I', '|' => 278,
-        'f', 'j', 'r', 't', '(', ')', '[', ']', '{', '}' => 333,
-        'm', 'w', 'W', 'M' => 833,
-        'A'...'H', 'J'...'L', 'N'...'V', 'X'...'Z' => 667,
-        else => 556,
+/// Accurate Adobe AFM Standard-14 width tables (1/1000 em) for printable ASCII `0x20..0x7E`.
+const helvetica_widths = [95]u16{
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, // ' '..'/'
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, // '0'..'?'
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, // '@'..'O'
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556, // 'P'..'_'
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, // '`'..'o'
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, // 'p'..'~'
+};
+
+const helvetica_bold_widths = [95]u16{
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+    975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+    333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+    611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+};
+
+const times_roman_widths = [95]u16{
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444,
+    921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
+    556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500,
+    333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500,
+    500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+};
+
+const times_bold_widths = [95]u16{
+    250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500,
+    930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778,
+    611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333, 278, 333, 581, 500,
+    333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500,
+    556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
+};
+
+pub fn standardFamilyWidth(fam: StandardFamily, ch: u8) u16 {
+    if (fam == .courier) return 600;
+    if (ch < 0x20 or ch > 0x7E) return 556;
+    const idx = ch - 0x20;
+    return switch (fam) {
+        .helvetica => helvetica_widths[idx],
+        .helvetica_bold => helvetica_bold_widths[idx],
+        .times_roman => times_roman_widths[idx],
+        .times_bold => times_bold_widths[idx],
+        .courier => 600,
     };
+}
+
+pub fn standardHelveticaWidth(ch: u8) u16 {
+    return standardFamilyWidth(.helvetica, ch);
 }

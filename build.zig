@@ -33,7 +33,8 @@ pub fn build(b: *std.Build) void {
     library.bundle_compiler_rt = library.root_module.resolved_target.?.result.os.tag != .freestanding;
     b.installArtifact(library);
 
-    // Freestanding Cortex-M85 compile check (zero heap / zero OS).
+    // Non-lazy freestanding Cortex-M85 compile check: exports C-ABI entry points
+    // invoking all public APIs so Zig Sema and Thumb-2 codegen compile every body.
     const cm85_target = b.resolveTargetQuery(.{
         .cpu_arch = .thumb,
         .os_tag = .freestanding,
@@ -41,7 +42,7 @@ pub fn build(b: *std.Build) void {
         .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m85 },
     });
     const freestanding_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = b.path("src/freestanding_check.zig"),
         .target = cm85_target,
         .optimize = .ReleaseSmall,
     });
@@ -55,9 +56,28 @@ pub fn build(b: *std.Build) void {
     freestanding_lib.bundle_compiler_rt = false;
     const freestanding_step = b.step(
         "check-freestanding",
-        "Compile fw_pdf for thumb-freestanding-eabihf (cortex_m85)",
+        "Compile non-lazy fw_pdf harness for thumb-freestanding-eabihf (cortex_m85)",
     );
     freestanding_step.dependOn(&freestanding_lib.step);
+
+    // Minimal host CLI renderer example: `zig build run -- page.pdf 0 out.pgm`
+    const cli_mod = b.createModule(.{
+        .root_source_file = b.path("examples/render_pgm.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_mod.addImport("fw_pdf", pdf_mod);
+    const cli_exe = b.addExecutable(.{
+        .name = "fw_pdf_render",
+        .root_module = cli_mod,
+    });
+    const run_cmd = b.addRunArtifact(cli_exe);
+    run_cmd.addPassthruArgs();
+    const run_step = b.step("run", "Render a PDF or DjVu page to an 8-bit grayscale PGM image");
+    run_step.dependOn(&run_cmd.step);
+
+    const example_build_step = b.step("check-example", "Compile host CLI renderer example");
+    example_build_step.dependOn(&cli_exe.step);
 
     const test_step = b.step("test", "Run fw_pdf unit, conformance, DjVu, and fuzz tests");
     const inline_test_mod = b.createModule(.{

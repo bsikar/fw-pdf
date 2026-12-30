@@ -22,8 +22,38 @@ pub const PageInfo = struct {
     media_box: Rect = default_media_box,
     crop_box: Rect = default_media_box,
     rotate: i32 = 0,
-    resources_val: ?lexer.Value = null,
-    contents_val: ?lexer.Value = null,
+    /// Value-type reference to the `/Page` or ancestor `/Pages` node owning `/Resources`.
+    /// Stored as an `ObjRef` (never a borrowed slice) so `PageInfo` stays valid across
+    /// `scratch` reuse even for `ObjStm`-compressed pages.
+    resources_owner_ref: ?lexer.ObjRef = null,
+};
+
+pub const PageLink = struct {
+    rect: Rect = .{},
+    dest_page: ?u32 = null,
+    dest_ref: ?lexer.ObjRef = null,
+    uri: FixedBuf(256) = .{},
+};
+
+pub const ViewerDirection = enum { l2r, r2l };
+
+/// Cached O(1) page index built once per document to avoid O(N) page-tree walks.
+pub const PageTable = struct {
+    items: []PageInfo,
+
+    pub fn build(doc: *const xref.Document, storage: []PageInfo, scratch: []u8) PdfError!PageTable {
+        const list = try collectPages(doc, storage, scratch);
+        return .{ .items = list };
+    }
+
+    pub fn count(self: PageTable) usize {
+        return self.items.len;
+    }
+
+    pub fn get(self: PageTable, page_index: u32) PdfError!PageInfo {
+        if (page_index >= self.items.len) return PdfError.PageOutOfRange;
+        return self.items[page_index];
+    }
 };
 
 pub const OutlineItem = struct {
@@ -49,7 +79,7 @@ const Inherited = struct {
     media_box: ?Rect = null,
     crop_box: ?Rect = null,
     rotate: ?i32 = null,
-    resources: ?lexer.Value = null,
+    resources_owner_ref: ?lexer.ObjRef = null,
 };
 
 pub fn parseRectArray(arr_bytes: []const u8) PdfError!Rect {
@@ -124,8 +154,8 @@ const WalkCtx = struct {
             const resolved = try self.doc.resolve(rv, dict_work);
             if (resolved.asInt()) |deg| cur.rotate = normalizeRotate(deg);
         }
-        if (try lexer.dictLookup(dict, "Resources")) |resv| {
-            cur.resources = resv;
+        if (try lexer.dictLookup(dict, "Resources")) |_| {
+            cur.resources_owner_ref = ref;
         }
 
         const type_val = (try lexer.dictLookup(dict, "Type")) orelse return PdfError.InvalidPageTree;
@@ -152,8 +182,7 @@ const WalkCtx = struct {
                 .media_box = mb,
                 .crop_box = if (cb.isEmpty()) mb else cb,
                 .rotate = cur.rotate orelse 0,
-                .resources_val = cur.resources,
-                .contents_val = try lexer.dictLookup(dict, "Contents"),
+                .resources_owner_ref = cur.resources_owner_ref,
             };
             if (self.target_index) |ti| {
                 if (ti == self.count) self.found_page = info;
@@ -198,6 +227,37 @@ pub fn collectPages(doc: *const xref.Document, out_pages: []PageInfo, scratch: [
     return out_pages[0..n];
 }
 
+/// Lazily resolves the page's `/Resources` dictionary (either directly on the
+/// page or inherited from an ancestor `/Pages` node) using `scratch`.
+pub fn resolvePageResources(
+    doc: *const xref.Document,
+    page: PageInfo,
+    scratch: []u8,
+) PdfError!?[]const u8 {
+    const owner_ref = page.resources_owner_ref orelse return null;
+    const owner_val = try doc.resolveObjNoDecrypt(owner_ref, scratch);
+    const owner_dict = owner_val.asDict() orelse return null;
+    const work = types.scratchAfter(scratch, owner_dict);
+    const res_val = (try lexer.dictLookup(owner_dict, "Resources")) orelse return null;
+    const resolved = try doc.resolve(res_val, work);
+    return resolved.asDict();
+}
+
+/// Returns the catalog `/ViewerPreferences /Direction` hint (`.r2l` or `.l2r`).
+pub fn getViewerDirection(doc: *const xref.Document, scratch: []u8) ViewerDirection {
+    const root_ref = doc.root_ref orelse return .l2r;
+    const cat = doc.resolveObjNoDecrypt(root_ref, scratch) catch return .l2r;
+    const cdict = cat.asDict() orelse return .l2r;
+    const work = types.scratchAfter(scratch, cdict);
+    const vpv = (lexer.dictLookup(cdict, "ViewerPreferences") catch null) orelse return .l2r;
+    const vp_obj = doc.resolve(vpv, work) catch return .l2r;
+    const vp_dict = vp_obj.asDict() orelse return .l2r;
+    const dir_v = (lexer.dictLookup(vp_dict, "Direction") catch null) orelse return .l2r;
+    const dir_name = dir_v.asName() orelse return .l2r;
+    if (lexer.nameEql(dir_name, "R2L")) return .r2l;
+    return .l2r;
+}
+
 /// Concatenates one or more content streams belonging to `page` into `out`.
 pub fn loadPageContents(
     doc: *const xref.Document,
@@ -205,19 +265,21 @@ pub fn loadPageContents(
     out: []u8,
     scratch: []u8,
 ) PdfError![]u8 {
-    const cval = page.contents_val orelse return out[0..0];
-    const work = types.scratchAfter(scratch, cval.backingSlice());
+    const page_val = try doc.resolveObjNoDecrypt(page.ref, scratch);
+    const page_dict = page_val.asDict() orelse return PdfError.InvalidPageTree;
+    const cval = (try lexer.dictLookup(page_dict, "Contents")) orelse return out[0..0];
+    const work = types.scratchAfter(scratch, page_dict);
     switch (cval) {
         .ref => |r| {
             const obj = try doc.resolveObjNoDecrypt(r, work);
             switch (obj) {
-                .stream => |s| return doc.decodeStreamBytes(s, r.num, r.gen, out, work),
+                .stream => |s| return doc.decodeStreamBytes(s, r.num, r.gen, out, types.scratchAfter(work, s.raw_data)),
                 .array => |arr| return loadContentArray(doc, arr, out, types.scratchAfter(work, arr)),
                 else => return PdfError.InvalidContentStream,
             }
         },
-        .array => |arr| return loadContentArray(doc, arr, out, work),
-        .stream => |s| return doc.decodeStreamBytes(s, page.ref.num, page.ref.gen, out, work),
+        .array => |arr| return loadContentArray(doc, arr, out, types.scratchAfter(work, arr)),
+        .stream => |s| return doc.decodeStreamBytes(s, page.ref.num, page.ref.gen, out, types.scratchAfter(work, s.raw_data)),
         else => return PdfError.InvalidContentStream,
     }
 }
@@ -242,10 +304,76 @@ fn loadContentArray(
             out[w] = '\n';
             w += 1;
         }
-        const piece = try doc.decodeStreamBytes(stm, ref.num, ref.gen, out[w..], scratch);
+        const piece = try doc.decodeStreamBytes(stm, ref.num, ref.gen, out[w..], types.scratchAfter(scratch, stm.raw_data));
         w += piece.len;
     }
     return out[0..w];
+}
+
+/// Extracts clickable `/Subtype /Link` annotations from a page's `/Annots` array.
+pub fn extractPageLinks(
+    doc: *const xref.Document,
+    page: PageInfo,
+    pages_list: []const PageInfo,
+    out_links: []PageLink,
+    scratch: []u8,
+) PdfError![]PageLink {
+    const page_val = try doc.resolveObjNoDecrypt(page.ref, scratch);
+    const page_dict = page_val.asDict() orelse return out_links[0..0];
+    const pwork = types.scratchAfter(scratch, page_dict);
+    const annots_v = (try lexer.dictLookup(page_dict, "Annots")) orelse return out_links[0..0];
+    const annots_obj = try doc.resolve(annots_v, pwork);
+    const annots_arr = annots_obj.asArray() orelse return out_links[0..0];
+    const awork = types.scratchAfter(pwork, annots_arr);
+
+    var it = lexer.ArrayIter.init(annots_arr);
+    var count: usize = 0;
+    while (try it.next()) |elem| {
+        if (count >= out_links.len) break;
+        const annot_ref = elem.asRef() orelse page.ref;
+        const annot_obj = doc.resolve(elem, awork) catch continue;
+        const adict = annot_obj.asDict() orelse continue;
+        const sub_v = (lexer.dictLookup(adict, "Subtype") catch null) orelse continue;
+        const sub = sub_v.asName() orelse continue;
+        if (!lexer.nameEql(sub, "Link")) continue;
+
+        const sub_work = types.scratchAfter(awork, adict);
+        const rect_v = (lexer.dictLookup(adict, "Rect") catch null) orelse continue;
+        const rect_obj = doc.resolve(rect_v, sub_work) catch continue;
+        const rect_arr = rect_obj.asArray() orelse continue;
+        const rect = parseRectArray(rect_arr) catch continue;
+
+        var link = PageLink{ .rect = rect };
+        if (resolveOutlineDest(doc, adict, sub_work) catch null) |dref| {
+            link.dest_ref = dref;
+            for (pages_list) |pg| {
+                if (pg.ref.eql(dref)) {
+                    link.dest_page = pg.page_index;
+                    break;
+                }
+            }
+        }
+        if (lexer.dictLookup(adict, "A") catch null) |av| {
+            if (doc.resolve(av, sub_work)) |aobj| {
+                if (aobj.asDict()) |act_d| {
+                    const act_work = types.scratchAfter(sub_work, act_d);
+                    if (lexer.dictLookup(act_d, "URI") catch null) |uv| {
+                        const str_ref = uv.asRef() orelse annot_ref;
+                        if (doc.resolve(uv, act_work)) |uobj| {
+                            if (uobj.asString()) |sv| {
+                                var raw_uri: [256]u8 = undefined;
+                                const raw = doc.decodeStringBytes(sv, str_ref.num, str_ref.gen, &raw_uri) catch &.{};
+                                link.uri.len = types.copyUtf8Truncated(&link.uri.data, raw);
+                            }
+                        } else |_| {}
+                    }
+                }
+            } else |_| {}
+        }
+        out_links[count] = link;
+        count += 1;
+    }
+    return out_links[0..count];
 }
 
 /// Extracts outline bookmarks from `/Catalog -> /Outlines` with cycle detection.
@@ -265,7 +393,7 @@ pub fn extractOutlines(
     const first_val = (try lexer.dictLookup(out_dict, "First")) orelse return out_items[0..0];
     const first_ref = first_val.asRef() orelse return out_items[0..0];
 
-    var visited: [256]lexer.ObjRef = undefined;
+    var visited: [1024]u32 = undefined;
     var vis_len: usize = 0;
     var count: usize = 0;
     try walkOutlineSiblings(doc, pages, first_ref, 0, out_items, &count, &visited, &vis_len, scratch);
@@ -279,7 +407,7 @@ fn walkOutlineSiblings(
     depth: u8,
     out_items: []OutlineItem,
     count: *usize,
-    visited: *[256]lexer.ObjRef,
+    visited: *[1024]u32,
     vis_len: *usize,
     scratch: []u8,
 ) PdfError!void {
@@ -287,10 +415,10 @@ fn walkOutlineSiblings(
     var cur_opt: ?lexer.ObjRef = start_ref;
     while (cur_opt) |ref| {
         for (visited[0..vis_len.*]) |v| {
-            if (v.eql(ref)) return PdfError.CycleDetected;
+            if (v == ref.num) return PdfError.CycleDetected;
         }
         if (vis_len.* >= visited.len) return PdfError.LimitExceeded;
-        visited[vis_len.*] = ref;
+        visited[vis_len.*] = ref.num;
         vis_len.* += 1;
 
         const val = try doc.resolveObjNoDecrypt(ref, scratch);
@@ -331,24 +459,156 @@ fn walkOutlineSiblings(
     }
 }
 
+fn resolveDestValue(doc: *const xref.Document, dv: lexer.Value, scratch: []u8) PdfError!?lexer.ObjRef {
+    const res = try doc.resolve(dv, scratch);
+    if (res.asArray()) |arr| {
+        var it = lexer.ArrayIter.init(arr);
+        if (try it.next()) |first| return first.asRef();
+        return null;
+    }
+    if (res.asDict()) |dd| {
+        const dwork = types.scratchAfter(scratch, dd);
+        if (try lexer.dictLookup(dd, "D")) |inner_d| {
+            const inner_res = try doc.resolve(inner_d, dwork);
+            if (inner_res.asArray()) |arr| {
+                var it = lexer.ArrayIter.init(arr);
+                if (try it.next()) |first| return first.asRef();
+            }
+        }
+        return null;
+    }
+    var name_buf: [128]u8 = undefined;
+    const dest_name: []const u8 = if (res.asString()) |sv|
+        sv.decode(&name_buf) catch return null
+    else if (res.asName()) |n|
+        n
+    else
+        return null;
+    return resolveNamedDest(doc, dest_name, scratch);
+}
+
+fn resolveNamedDest(doc: *const xref.Document, dest_name: []const u8, scratch: []u8) PdfError!?lexer.ObjRef {
+    const root_ref = doc.root_ref orelse return null;
+    const cat = try doc.resolveObjNoDecrypt(root_ref, scratch);
+    const cdict = cat.asDict() orelse return null;
+    const cwork = types.scratchAfter(scratch, cdict);
+
+    // 1. Legacy PDF 1.1 /Catalog -> /Dests dictionary
+    if (try lexer.dictLookup(cdict, "Dests")) |dests_v| {
+        const dobj = try doc.resolve(dests_v, cwork);
+        if (dobj.asDict()) |ddict| {
+            const dwork = types.scratchAfter(cwork, ddict);
+            if (try lexer.dictLookup(ddict, dest_name)) |entry| {
+                return resolveDestTarget(doc, entry, dwork);
+            }
+        }
+    }
+
+    // 2. PDF 1.2+ /Catalog -> /Names -> /Dests name tree
+    const names_v = (try lexer.dictLookup(cdict, "Names")) orelse return null;
+    const names_obj = try doc.resolve(names_v, cwork);
+    const names_dict = names_obj.asDict() orelse return null;
+    const nwork = types.scratchAfter(cwork, names_dict);
+    const dests_tree_v = (try lexer.dictLookup(names_dict, "Dests")) orelse return null;
+    return searchNameTree(doc, dests_tree_v, dest_name, nwork, 0);
+}
+
+fn resolveDestTarget(doc: *const xref.Document, val: lexer.Value, scratch: []u8) PdfError!?lexer.ObjRef {
+    const res = try doc.resolve(val, scratch);
+    if (res.asArray()) |arr| {
+        var it = lexer.ArrayIter.init(arr);
+        if (try it.next()) |first| return first.asRef();
+    } else if (res.asDict()) |d| {
+        const dwork = types.scratchAfter(scratch, d);
+        if (try lexer.dictLookup(d, "D")) |inner| {
+            const ires = try doc.resolve(inner, dwork);
+            if (ires.asArray()) |arr| {
+                var it = lexer.ArrayIter.init(arr);
+                if (try it.next()) |first| return first.asRef();
+            }
+        }
+    }
+    return null;
+}
+
+fn searchNameTree(
+    doc: *const xref.Document,
+    node_val: lexer.Value,
+    target: []const u8,
+    scratch: []u8,
+    depth: u8,
+) PdfError!?lexer.ObjRef {
+    if (depth >= 16) return null;
+    const node = try doc.resolve(node_val, scratch);
+    const dict = node.asDict() orelse return null;
+    const work = types.scratchAfter(scratch, dict);
+
+    // Optional /Limits [min max] pruning
+    if (try lexer.dictLookup(dict, "Limits")) |lv| {
+        const lres = try doc.resolve(lv, work);
+        if (lres.asArray()) |larr| {
+            var lit = lexer.ArrayIter.init(larr);
+            var min_b: [128]u8 = undefined;
+            var max_b: [128]u8 = undefined;
+            const lo_v = try lit.next();
+            const hi_v = try lit.next();
+            if (lo_v != null and hi_v != null) {
+                if (lo_v.?.asString()) |los| {
+                    if (hi_v.?.asString()) |his| {
+                        const lo = los.decode(&min_b) catch &.{};
+                        const hi = his.decode(&max_b) catch &.{};
+                        if (std.mem.order(u8, target, lo) == .lt or std.mem.order(u8, target, hi) == .gt) {
+                            return null;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (try lexer.dictLookup(dict, "Names")) |nv| {
+        const nres = try doc.resolve(nv, work);
+        if (nres.asArray()) |narr| {
+            const nwork = types.scratchAfter(work, narr);
+            var it = lexer.ArrayIter.init(narr);
+            var kbuf: [128]u8 = undefined;
+            while (try it.next()) |kv| {
+                const vv = (try it.next()) orelse break;
+                if (kv.asString()) |sv| {
+                    const k = sv.decode(&kbuf) catch continue;
+                    if (std.mem.eql(u8, k, target)) {
+                        return resolveDestTarget(doc, vv, nwork);
+                    }
+                }
+            }
+        }
+    }
+
+    if (try lexer.dictLookup(dict, "Kids")) |kv| {
+        const kres = try doc.resolve(kv, work);
+        if (kres.asArray()) |karr| {
+            const kwork = types.scratchAfter(work, karr);
+            var it = lexer.ArrayIter.init(karr);
+            while (try it.next()) |kid| {
+                if (try searchNameTree(doc, kid, target, kwork, depth + 1)) |found| {
+                    return found;
+                }
+            }
+        }
+    }
+    return null;
+}
+
 fn resolveOutlineDest(doc: *const xref.Document, dict: []const u8, scratch: []u8) PdfError!?lexer.ObjRef {
     if (try lexer.dictLookup(dict, "Dest")) |dv| {
-        const res = try doc.resolve(dv, scratch);
-        if (res.asArray()) |arr| {
-            var it = lexer.ArrayIter.init(arr);
-            if (try it.next()) |first| return first.asRef();
-        }
+        if (try resolveDestValue(doc, dv, scratch)) |r| return r;
     }
     if (try lexer.dictLookup(dict, "A")) |av| {
         const res = try doc.resolve(av, scratch);
         if (res.asDict()) |ad| {
             const ad_work = types.scratchAfter(scratch, ad);
             if (try lexer.dictLookup(ad, "D")) |dv| {
-                const dres = try doc.resolve(dv, ad_work);
-                if (dres.asArray()) |arr| {
-                    var it = lexer.ArrayIter.init(arr);
-                    if (try it.next()) |first| return first.asRef();
-                }
+                if (try resolveDestValue(doc, dv, ad_work)) |r| return r;
             }
         }
     }

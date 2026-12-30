@@ -5,6 +5,7 @@
 //! `FlateDecode` streams.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 const PdfError = types.PdfError;
 
@@ -323,38 +324,40 @@ fn decodeHuffmanBlock(
     }
 }
 
-/// Wraps raw data into a valid RFC 1950 zlib stream using stored DEFLATE blocks.
-pub fn zlibCompressStored(src: []const u8, out: []u8) PdfError![]u8 {
-    var w: usize = 0;
-    if (out.len < 6) return PdfError.BufferTooSmall;
-    out[w] = 0x78;
-    out[w + 1] = 0x01;
-    w += 2;
+/// Test-only RFC 1950 stored zlib wrapper (excluded from non-test production builds).
+const zlibCompressStored = if (builtin.is_test) struct {
+    fn call(src: []const u8, out: []u8) PdfError![]u8 {
+        var w: usize = 0;
+        if (out.len < 6) return PdfError.BufferTooSmall;
+        out[w] = 0x78;
+        out[w + 1] = 0x01;
+        w += 2;
 
-    var pos: usize = 0;
-    while (true) {
-        const chunk = @min(src.len - pos, 65535);
-        const is_last = pos + chunk == src.len;
-        if (5 + chunk + 4 > out.len - w) return PdfError.BufferTooSmall;
-        out[w] = @intFromBool(is_last);
-        const len16: u16 = @intCast(chunk);
-        const nlen16: u16 = ~len16;
-        out[w + 1] = @truncate(len16);
-        out[w + 2] = @truncate(len16 >> 8);
-        out[w + 3] = @truncate(nlen16);
-        out[w + 4] = @truncate(nlen16 >> 8);
-        w += 5;
-        @memcpy(out[w .. w + chunk], src[pos .. pos + chunk]);
-        w += chunk;
-        pos += chunk;
-        if (is_last) break;
+        var pos: usize = 0;
+        while (true) {
+            const chunk = @min(src.len - pos, 65535);
+            const is_last = pos + chunk == src.len;
+            if (5 + chunk + 4 > out.len - w) return PdfError.BufferTooSmall;
+            out[w] = @intFromBool(is_last);
+            const len16: u16 = @intCast(chunk);
+            const nlen16: u16 = ~len16;
+            out[w + 1] = @truncate(len16);
+            out[w + 2] = @truncate(len16 >> 8);
+            out[w + 3] = @truncate(nlen16);
+            out[w + 4] = @truncate(nlen16 >> 8);
+            w += 5;
+            @memcpy(out[w .. w + chunk], src[pos .. pos + chunk]);
+            w += chunk;
+            pos += chunk;
+            if (is_last) break;
+        }
+
+        const chk = adler32(src);
+        std.mem.writeInt(u32, out[w..][0..4], chk, .big);
+        w += 4;
+        return out[0..w];
     }
-
-    const chk = adler32(src);
-    std.mem.writeInt(u32, out[w..][0..4], chk, .big);
-    w += 4;
-    return out[0..w];
-}
+}.call else {};
 
 test "pdf flate roundtrips stored zlib stream and checks adler32" {
     const testing = std.testing;
