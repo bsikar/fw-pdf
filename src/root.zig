@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Public surface of `fw_pdf` -- pure-Zig, zero-heap, freestanding PDF 1.7/2.0
+//! Public surface of `fw_pdf` -- Zig, zero-heap, freestanding PDF 1.7/2.0
 //! and DjVu parser, filter chain, Standard Security Handler, content-stream
 //! interpreter, font/CMap subsystem, bounded-RAM grayscale band rasterizer,
 //! smart reading tools, and DjVu container/decoder.

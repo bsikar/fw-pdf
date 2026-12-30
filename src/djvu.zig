@@ -1,7 +1,7 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Zero-heap pure-Zig DjVu (`AT&TFORM`/`DJVU`/`DJVM`) container parser,
+//! Zero-heap Zig DjVu (`AT&TFORM`/`DJVU`/`DJVM`) container parser,
 //! `BGjp` JPEG background decoder, ZP adaptive binary arithmetic coder,
 //! BZZ (BWT+MTF) block decoder, and compact `JB2Z`/`IW4Z` bi-level/wavelet
 //! decoders.
