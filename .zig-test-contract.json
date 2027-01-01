@@ -1,0 +1,32 @@
+{
+  "test_roots": [
+    "src/root.zig",
+    "tests/core.zig",
+    "tests/render.zig",
+    "tests/fuzz.zig"
+  ],
+  "covered_sources": [
+    "src/ccitt.zig",
+    "src/content.zig",
+    "src/dct.zig",
+    "src/djvu.zig",
+    "src/filters.zig",
+    "src/flate.zig",
+    "src/font.zig",
+    "src/freestanding_check.zig",
+    "src/lexer.zig",
+    "src/pages.zig",
+    "src/raster.zig",
+    "src/reading.zig",
+    "src/root.zig",
+    "src/security.zig",
+    "src/types.zig",
+    "src/xref.zig",
+    "tests/core.zig",
+    "tests/fuzz.zig",
+    "tests/pdf_builder.zig",
+    "tests/render.zig",
+    "tests/test_helpers.zig"
+  ],
+  "minimum_tests": 80
+}

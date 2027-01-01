@@ -9,7 +9,7 @@ Standalone, freestanding, zero-heap Zig `0.17.0` PDF 1.7/2.0 and DjVu rendering 
 ## Usage
 
 ```bash
-zig fetch --save https://github.com/bsikar/fw-pdf/archive/refs/tags/v0.1.1.tar.gz
+zig fetch --save https://github.com/bsikar/fw-pdf/archive/refs/tags/v0.1.2.tar.gz
 ```
 
 ```zig
